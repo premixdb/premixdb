@@ -1,0 +1,17 @@
+[package]
+name = "premixdb-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PyO3 Python bindings for premixdb-core"
+
+[lib]
+name = "_premixdb_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+premixdb-core = { path = "../premixdb-core" }
+pyo3.workspace = true
+
+[lints]
+workspace = true

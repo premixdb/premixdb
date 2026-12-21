@@ -2,7 +2,7 @@ UV ?= uv
 UVX ?= uvx
 RUN = $(UV) run --locked
 
-.PHONY: help install shell sync lint format typecheck protos test test-all integration coverage check build publish audit benchmark
+.PHONY: help install shell sync lint format typecheck protos test test-all integration coverage check build publish audit benchmark rust-develop rust-test rust-lint rust-check
 
 help:
 	@echo 'make shell     Run the local checkout with uvx'
@@ -17,6 +17,10 @@ help:
 	@echo 'make publish   Build, validate, and publish to PyPI'
 	@echo 'make audit     Audit locked runtime dependencies for known vulnerabilities'
 	@echo 'make benchmark Measure performance and save a local baseline'
+	@echo 'make rust-develop Build and install the Rust PyO3 extension into the active venv'
+	@echo 'make rust-test Run Cargo workspace unit tests'
+	@echo 'make rust-lint Run cargo fmt --check and clippy across the Rust workspace'
+	@echo 'make rust-check Run Rust lint, unit tests, and PyO3 extension build'
 
 install:
 	$(UV) tool install --editable .
@@ -71,3 +75,17 @@ audit:
 
 benchmark:
 	$(RUN) pytest tests/benchmarks -n 0 -m performance --benchmark-enable --benchmark-only --benchmark-save=local
+
+rust-develop:
+	$(RUN) maturin develop --manifest-path crates/premixdb-py/Cargo.toml
+
+rust-test:
+	cargo test --workspace
+
+rust-lint:
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
+
+rust-check: rust-lint rust-test rust-develop
+	$(RUN) pytest tests/test_rust_workspace.py -n 0
+

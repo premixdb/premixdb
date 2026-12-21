@@ -18,3 +18,5 @@ __pycache__/
 .coverage
 .coverage.*
 /reports/
+/target/
+

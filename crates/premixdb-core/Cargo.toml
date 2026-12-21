@@ -1,0 +1,14 @@
+[package]
+name = "premixdb-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure Rust storage, curation, mixing, and tokenization core for premixdb"
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
