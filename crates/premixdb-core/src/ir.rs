@@ -1,5 +1,10 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::columns::FieldProjection;
+use crate::decontaminate::DecontaminateSpec;
+use crate::dedupe::OrderKey;
 use crate::error::{CoreError, Result};
 use crate::identity::{CanonicalHasher, Digest};
 
@@ -96,12 +101,65 @@ impl FilterExpr {
     }
 }
 
+/// Single step in a declarative query plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum QueryStep {
+    Filter {
+        expr: FilterExpr,
+        #[serde(default)]
+        projection: FieldProjection,
+    },
+    DocumentIds {
+        ids: Vec<String>,
+    },
+    ExactDedupe {
+        #[serde(default)]
+        order_by: Vec<OrderKey>,
+        #[serde(default)]
+        line_level: bool,
+        #[serde(default)]
+        span_mode: bool,
+    },
+}
+
+/// Complete declarative query plan over one or more snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryPlan {
+    pub snapshot_ids: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<QueryStep>,
+    #[serde(default)]
+    pub decontaminate: Option<DecontaminateSpec>,
+}
+
+impl QueryPlan {
+    pub fn digest(&self) -> Result<Digest> {
+        let json = serde_json::to_vec(self)?;
+        let mut h = CanonicalHasher::new("query-plan/v1");
+        h.bytes(&json);
+        Ok(h.finish())
+    }
+}
+
 /// Train/validation/test split fractions (`p.Splits(...)`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SplitsSpec {
     pub train: f64,
     pub validation: f64,
     pub test: f64,
+    #[serde(default)]
+    pub seed: u64,
+}
+
+impl Default for SplitsSpec {
+    fn default() -> Self {
+        Self {
+            train: 0.8,
+            validation: 0.1,
+            test: 0.1,
+            seed: 0,
+        }
+    }
 }
 
 impl SplitsSpec {
@@ -128,7 +186,10 @@ impl SplitsSpec {
 
     pub fn digest(&self) -> Digest {
         let mut h = CanonicalHasher::new("splits/v1");
-        h.f64(self.train).f64(self.validation).f64(self.test);
+        h.f64(self.train)
+            .f64(self.validation)
+            .f64(self.test)
+            .u64(self.seed);
         h.finish()
     }
 }
@@ -203,6 +264,47 @@ impl RegMixSpec {
     }
 }
 
+/// Optional per-domain weight bounds and epoch limits (`p.Bounds(...)`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoundsSpec {
+    #[serde(default)]
+    pub lower: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub upper: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub max_epochs: Option<u32>,
+    #[serde(default)]
+    pub reference_tokens: Option<u64>,
+}
+
+/// Domain definition for mixture stratification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DomainSpec {
+    CorpusId,
+    ObjectUri,
+    ColumnTopClass(String),
+    Assignments(BTreeMap<String, String>),
+}
+
+/// Packing configuration (`p.Concat(...)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackingSpec {
+    pub sequence_length: usize,
+    pub separator: Option<u32>,
+    pub pad_token: Option<u32>,
+}
+
+impl PackingSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.sequence_length == 0 {
+            return Err(CoreError::InvalidArgument(
+                "sequence_length must be positive".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +315,7 @@ mod tests {
             train: 0.9,
             validation: 0.05,
             test: 0.05,
+            seed: 0,
         };
         assert!(valid.validate().is_ok());
 
@@ -220,6 +323,7 @@ mod tests {
             train: 0.8,
             validation: 0.1,
             test: 0.2,
+            seed: 0,
         };
         assert!(invalid.validate().is_err());
     }

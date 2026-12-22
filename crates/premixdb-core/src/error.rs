@@ -19,6 +19,15 @@ pub enum CoreError {
 
     #[error("storage I/O error: {0}")]
     Io(#[from] io::Error),
+
+    #[error("catalog database error: {0}")]
+    Database(#[from] rusqlite::Error),
+
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

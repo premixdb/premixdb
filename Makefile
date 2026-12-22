@@ -2,7 +2,7 @@ UV ?= uv
 UVX ?= uvx
 RUN = $(UV) run --locked
 
-.PHONY: help install shell sync lint format typecheck protos test test-all integration coverage check build publish audit benchmark rust-develop rust-test rust-lint rust-check
+.PHONY: help install shell sync lint format typecheck protos test test-all integration coverage check build publish audit benchmark rust-develop rust-test rust-lint rust-check verify-examples
 
 help:
 	@echo 'make shell     Run the local checkout with uvx'
@@ -21,6 +21,7 @@ help:
 	@echo 'make rust-test Run Cargo workspace unit tests'
 	@echo 'make rust-lint Run cargo fmt --check and clippy across the Rust workspace'
 	@echo 'make rust-check Run Rust lint, unit tests, and PyO3 extension build'
+	@echo 'make verify-examples Verify README and every example/recipe script end-to-end'
 
 install:
 	$(UV) tool install --editable .
@@ -87,5 +88,8 @@ rust-lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 rust-check: rust-lint rust-test rust-develop
-	$(RUN) pytest tests/test_rust_workspace.py -n 0
+	$(RUN) pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py -n 0
+
+verify-examples:
+	$(RUN) pytest tests/test_all_examples.py tests/test_readme_workflows.py -n 0
 

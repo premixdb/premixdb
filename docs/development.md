@@ -38,6 +38,7 @@ uv run --locked pytest tests/test_cli.py
 | `make rust-test` | Run Cargo workspace unit tests |
 | `make rust-lint` | Run `cargo fmt --check` and `cargo clippy` across the Rust workspace |
 | `make rust-check` | Run Rust lint, unit tests, and PyO3 extension smoke tests |
+| `make verify-examples` | Verify README and every example/recipe script end-to-end |
 
 `make check` runs the full quality suite. Local iteration can use individual
 commands. There are no commit or push hooks.
