@@ -16,11 +16,11 @@ pub mod stats;
 pub mod store;
 pub mod tokenize;
 
-pub use engine::Engine;
+pub use engine::{Engine, ProgressCallback, ProgressEvent, QuerySummary, StoredQuery};
 pub use error::{CoreError, Result};
 pub use identity::{CanonicalHasher, Digest, blake3_digest, blake3_hex};
 pub use reader::{ShardReader, feistel_permutation};
-pub use tokenize::CoreTokenizer;
+pub use tokenize::{CoreTokenizer, TokenByteRange};
 
 /// Explicit schema/execution version for the Rust core engine.
 pub const ENGINE_VERSION: &str = "0.1.3-rust-v1";

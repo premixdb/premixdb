@@ -1,15 +1,18 @@
 //! Unified embedded Rust execution engine for premixdb.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use ahash::AHashSet;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use crate::ENGINE_VERSION;
 use crate::columns::{
-    ColumnData, NumericSummary, filter_document_ids, filter_mask, summarize_numeric,
+    ColumnData, FieldProjection, MappedColumn, NumericSummary, filter_document_ids, filter_mask,
+    filter_u64_le_bytes, summarize_numeric, summarize_u64_le_bytes,
 };
 use crate::decontaminate::{ContaminationMatch, decontaminate};
 use crate::dedupe::{
@@ -19,7 +22,8 @@ use crate::dedupe::{
 use crate::error::{CoreError, Result};
 use crate::identity::{CanonicalHasher, from_hex, to_hex};
 use crate::ir::{
-    BoundsSpec, DomainSpec, PackingSpec, QueryPlan, QueryStep, RegMixSpec, SplitsSpec,
+    BoundsSpec, ComparisonOp, DomainSpec, PackingSpec, QueryPlan, QueryStep, RegMixSpec,
+    ScalarValue, SplitsSpec,
 };
 use crate::mix::{
     SplitName, allocate_tokens, content_split, draw_documents, generate_regmix_candidates,
@@ -27,13 +31,46 @@ use crate::mix::{
 };
 use crate::reader::ShardReader;
 use crate::snapshot::{
-    DocumentMeta, PreviewDocument, SnapshotView, SourceRecord, capture_snapshot, truncate_chars,
+    DocumentMeta, PreviewDocument, SnapshotMetaView, SnapshotView, SourceRecord, capture_snapshot,
+    truncate_chars,
 };
 use crate::stats::{compute_text_stats_batch, stats_to_columns};
 use crate::store::{CorpusRecord, DatasetRecord, SnapshotRecord, Store};
 use crate::tokenize::{
-    CoreTokenizer, PackOccurrence, PackingProfile, SequenceSpan, pack_occurrences,
+    CoreTokenizer, PackOccurrence, PackingProfile, SequenceSpan, TokenByteRange,
+    decode_spans_binary, encode_spans_binary, pack_occurrences,
 };
+
+const QUERY_MAGIC: &[u8; 8] = b"PMXQRY1\0";
+
+/// Structured progress event emitted during long-running engine stages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub stage: String,
+    pub completed: u64,
+    pub total: Option<u64>,
+    pub message: String,
+}
+
+/// Optional thread-safe progress callback passed into engine operations.
+pub type ProgressCallback<'a> = &'a (dyn Fn(&ProgressEvent) + Send + Sync);
+
+fn emit_progress(
+    cb: Option<ProgressCallback<'_>>,
+    stage: &str,
+    completed: u64,
+    total: Option<u64>,
+    message: impl Into<String>,
+) {
+    if let Some(f) = cb {
+        f(&ProgressEvent {
+            stage: stage.to_string(),
+            completed,
+            total,
+            message: message.into(),
+        });
+    }
+}
 
 /// Per-step execution summary inside a `QueryProfile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,19 +91,127 @@ pub struct QueryProfile {
     pub field_summaries: BTreeMap<String, NumericSummary>,
 }
 
-/// Persisted result of executing a `QueryPlan`.
+/// Lightweight summary returned across FFI when executing or reopening a query (no text copies).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryExecutionResult {
+pub struct QuerySummary {
     pub query_id: String,
     pub snapshot_ids: Vec<String>,
-    pub docs: Vec<DocumentMeta>,
-    pub texts: Vec<String>,
-    /// Original `(snapshot_id, snapshot_ordinal)` for each retained document (for column lookup).
-    pub source_ordinals: Vec<(String, usize)>,
+    pub profile: QueryProfile,
+}
+
+/// Compact persisted representation of a completed query: `RoaringBitmap` selection mask + metadata
+/// + sparse `modified_texts` only when line-dedupe/span-decontamination mutated a document.
+#[derive(Debug, Clone)]
+pub struct StoredQuery {
+    pub query_id: String,
+    pub snapshot_ids: Vec<String>,
+    pub active: RoaringBitmap,
     pub profile: QueryProfile,
     pub dropped_duplicates: HashMap<String, String>,
     pub contamination: HashMap<String, Vec<ContaminationMatch>>,
     pub retained_ranges: HashMap<String, Vec<(usize, usize)>>,
+    pub modified_texts: HashMap<u32, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredQueryMeta {
+    query_id: String,
+    snapshot_ids: Vec<String>,
+    profile: QueryProfile,
+    dropped_duplicates: HashMap<String, String>,
+    contamination: HashMap<String, Vec<ContaminationMatch>>,
+    retained_ranges: HashMap<String, Vec<(usize, usize)>>,
+    #[serde(default)]
+    modified_texts: HashMap<u32, String>,
+}
+
+impl StoredQuery {
+    pub fn summary(&self) -> QuerySummary {
+        QuerySummary {
+            query_id: self.query_id.clone(),
+            snapshot_ids: self.snapshot_ids.clone(),
+            profile: self.profile.clone(),
+        }
+    }
+
+    fn to_binary(&self) -> Result<Vec<u8>> {
+        let mut bitmap_bytes = Vec::new();
+        self.active
+            .serialize_into(&mut bitmap_bytes)
+            .map_err(CoreError::Io)?;
+        let meta = StoredQueryMeta {
+            query_id: self.query_id.clone(),
+            snapshot_ids: self.snapshot_ids.clone(),
+            profile: self.profile.clone(),
+            dropped_duplicates: self.dropped_duplicates.clone(),
+            contamination: self.contamination.clone(),
+            retained_ranges: self.retained_ranges.clone(),
+            modified_texts: self.modified_texts.clone(),
+        };
+        let meta_json = serde_json::to_vec(&meta)?;
+        let mut out = Vec::with_capacity(12 + bitmap_bytes.len() + meta_json.len());
+        out.extend_from_slice(QUERY_MAGIC);
+        out.extend_from_slice(&(bitmap_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bitmap_bytes);
+        out.extend_from_slice(&meta_json);
+        Ok(out)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < QUERY_MAGIC.len() + 4 || &bytes[..QUERY_MAGIC.len()] != QUERY_MAGIC {
+            // Backward compatibility with legacy JSON QueryExecutionResult blobs.
+            let legacy: LegacyQueryResult = serde_json::from_slice(bytes)?;
+            let active: RoaringBitmap = (0..legacy.docs.len() as u32).collect();
+            let modified_texts: HashMap<u32, String> = legacy
+                .texts
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| (i as u32, t))
+                .collect();
+            return Ok(Self {
+                query_id: legacy.query_id,
+                snapshot_ids: legacy.snapshot_ids,
+                active,
+                profile: legacy.profile,
+                dropped_duplicates: legacy.dropped_duplicates,
+                contamination: legacy.contamination,
+                retained_ranges: legacy.retained_ranges,
+                modified_texts,
+            });
+        }
+        let bm_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let bm_end = 12 + bm_len;
+        if bm_end > bytes.len() {
+            return Err(CoreError::Integrity(
+                "truncated RoaringBitmap in stored query blob".into(),
+            ));
+        }
+        let active = RoaringBitmap::deserialize_from(Cursor::new(&bytes[12..bm_end]))
+            .map_err(CoreError::Io)?;
+        let meta: StoredQueryMeta = serde_json::from_slice(&bytes[bm_end..])?;
+        Ok(Self {
+            query_id: meta.query_id,
+            snapshot_ids: meta.snapshot_ids,
+            active,
+            profile: meta.profile,
+            dropped_duplicates: meta.dropped_duplicates,
+            contamination: meta.contamination,
+            retained_ranges: meta.retained_ranges,
+            modified_texts: meta.modified_texts,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyQueryResult {
+    query_id: String,
+    snapshot_ids: Vec<String>,
+    docs: Vec<DocumentMeta>,
+    texts: Vec<String>,
+    profile: QueryProfile,
+    dropped_duplicates: HashMap<String, String>,
+    contamination: HashMap<String, Vec<ContaminationMatch>>,
+    retained_ranges: HashMap<String, Vec<(usize, usize)>>,
 }
 
 /// Sequence range `[start, stop)` for a split inside a packed dataset.
@@ -83,6 +228,8 @@ pub struct DatasetMetadata {
     pub query_id: String,
     pub sequence_length: usize,
     pub tokenizer_digest: String,
+    #[serde(default)]
+    pub tokenizer_blob: Option<String>,
     pub total_profile: PackingProfile,
     pub split_ranges: BTreeMap<String, SplitRange>,
     pub split_profiles: BTreeMap<String, PackingProfile>,
@@ -164,7 +311,33 @@ impl Engine {
         sources: Vec<SourceRecord>,
         base_snapshot_id: Option<&str>,
     ) -> Result<SnapshotRecord> {
-        capture_snapshot(&self.store, corpus_name, sources, base_snapshot_id)
+        self.capture_snapshot_with_progress(corpus_name, sources, base_snapshot_id, None)
+    }
+
+    pub fn capture_snapshot_with_progress(
+        &self,
+        corpus_name: &str,
+        sources: Vec<SourceRecord>,
+        base_snapshot_id: Option<&str>,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> Result<SnapshotRecord> {
+        let total = sources.len() as u64;
+        emit_progress(
+            progress,
+            "capture",
+            0,
+            Some(total),
+            format!("capturing {total} documents into {corpus_name:?}"),
+        );
+        let rec = capture_snapshot(&self.store, corpus_name, sources, base_snapshot_id)?;
+        emit_progress(
+            progress,
+            "capture",
+            rec.doc_count,
+            Some(rec.doc_count),
+            format!("captured snapshot {}", &rec.snapshot_id[..12]),
+        );
+        Ok(rec)
     }
 
     pub fn get_corpus(&self, corpus_name: &str) -> Result<Option<CorpusRecord>> {
@@ -183,6 +356,10 @@ impl Engine {
 
     pub fn load_snapshot(&self, snapshot_id: &str) -> Result<SnapshotView> {
         SnapshotView::load(&self.store, snapshot_id)
+    }
+
+    pub fn load_snapshot_meta(&self, snapshot_id: &str) -> Result<SnapshotMetaView> {
+        SnapshotMetaView::load(&self.store, snapshot_id)
     }
 
     pub fn snapshot_preview(
@@ -222,8 +399,6 @@ impl Engine {
     }
 
     /// Match a snapshot against the packaged `demo-enrichment.json` fixture by UTF-8 SHA-256.
-    /// If every document in `snapshot_id` matches a producer's rows, persists its columns
-    /// (`quality.*` and/or `weborganizer.topic`) and returns the list of populated field names.
     pub fn apply_demo_enrichment_fixture(
         &self,
         snapshot_id: &str,
@@ -342,7 +517,15 @@ impl Engine {
 
     // ---- Unified Columnar Query Engine ----
 
-    pub fn execute_query(&self, plan: &QueryPlan) -> Result<QueryExecutionResult> {
+    pub fn execute_query(&self, plan: &QueryPlan) -> Result<StoredQuery> {
+        self.execute_query_with_progress(plan, None)
+    }
+
+    pub fn execute_query_with_progress(
+        &self,
+        plan: &QueryPlan,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> Result<StoredQuery> {
         if plan.snapshot_ids.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "query requires at least one snapshot".to_string(),
@@ -350,49 +533,89 @@ impl Engine {
         }
         let query_id = to_hex(&plan.digest()?);
         if let Some((_, result_blob)) = self.store.get_query(&query_id)? {
-            let bytes = self.store.blobs().get_bytes(&result_blob)?;
-            let cached: QueryExecutionResult = serde_json::from_slice(&bytes)?;
+            let blob = self.store.blobs().get_mmap(&result_blob)?;
+            let cached = StoredQuery::from_bytes(blob.as_bytes())?;
+            emit_progress(
+                progress,
+                "query",
+                cached.profile.output_documents,
+                Some(cached.profile.input_documents),
+                "reused cached query result",
+            );
             return Ok(cached);
         }
 
-        // Gather documents across all input snapshots (preserving deterministic snapshot order).
-        let mut docs: Vec<DocumentMeta> = Vec::new();
-        let mut texts: Vec<String> = Vec::new();
-        let mut source_ordinals: Vec<(String, usize)> = Vec::new();
-        let mut snap_ranges: Vec<(String, usize, usize)> = Vec::new();
-
+        // Open zero-copy metadata views first (never reads text_blob unless a step needs text).
+        let mut meta_views: Vec<SnapshotMetaView> = Vec::with_capacity(plan.snapshot_ids.len());
+        let mut snap_ranges: Vec<(String, usize, usize)> =
+            Vec::with_capacity(plan.snapshot_ids.len());
+        let mut total_docs = 0usize;
         for snap_id in &plan.snapshot_ids {
-            let view = self.load_snapshot(snap_id)?;
-            let start = docs.len();
-            for i in 0..view.len() {
-                docs.push(view.docs[i].clone());
-                texts.push(view.text(i)?.to_string());
-                source_ordinals.push((snap_id.clone(), i));
-            }
-            snap_ranges.push((snap_id.clone(), start, docs.len()));
+            let mv = self.load_snapshot_meta(snap_id)?;
+            let start = total_docs;
+            total_docs += mv.len();
+            snap_ranges.push((snap_id.clone(), start, total_docs));
+            meta_views.push(mv);
         }
 
-        let input_documents = docs.len() as u64;
-        let mut active: RoaringBitmap = (0..docs.len() as u32).collect();
+        let input_documents = total_docs as u64;
+        let total_steps = plan.steps.len() as u64 + u64::from(plan.decontaminate.is_some());
+        emit_progress(
+            progress,
+            "query",
+            0,
+            Some(total_steps),
+            format!("executing query over {input_documents} documents"),
+        );
+
+        let mut active: RoaringBitmap = (0..total_docs as u32).collect();
         let mut step_profiles = Vec::new();
         let mut dropped_duplicates = HashMap::new();
         let mut contamination = HashMap::new();
         let mut retained_ranges = HashMap::new();
 
-        // Cache loaded columns aligned across union snapshots.
+        // Lazy text/doc materialization: untouched for pure filter / document_id queries!
+        let mut lazy_views: Option<Vec<SnapshotView>> = None;
+        let mut lazy_docs: Option<Vec<DocumentMeta>> = None;
+        let mut lazy_texts: Option<Vec<String>> = None;
+        let mut texts_modified = false;
+
+        // Caches for single-snapshot zero-copy mmap columns vs multi-snapshot concatenated columns.
+        let single_snapshot = plan.snapshot_ids.len() == 1;
+        let mut mapped_columns: HashMap<String, MappedColumn> = HashMap::new();
         let mut loaded_columns: HashMap<String, ColumnData> = HashMap::new();
 
-        for step in &plan.steps {
+        for (step_idx, step) in plan.steps.iter().enumerate() {
             let before = active.len();
             match step {
                 QueryStep::Filter { expr, projection } => {
-                    let col = if is_intrinsic_field(&expr.field) {
-                        None
+                    if !texts_modified && single_snapshot {
+                        active = self.filter_single_snapshot_fast(
+                            &active,
+                            &meta_views[0],
+                            &plan.snapshot_ids[0],
+                            expr,
+                            projection,
+                            &mut mapped_columns,
+                        )?;
+                    } else if !texts_modified && is_intrinsic_field(&expr.field) {
+                        active = filter_union_intrinsic(&active, &meta_views, &snap_ranges, expr)?;
                     } else {
-                        self.load_union_column(&snap_ranges, &mut loaded_columns, &expr.field)?
-                    };
-                    active =
-                        filter_mask(&active, &docs, Some(&texts), expr, projection, col.as_ref())?;
+                        let docs = ensure_docs(&mut lazy_docs, &meta_views)?;
+                        let col = if is_intrinsic_field(&expr.field) {
+                            None
+                        } else {
+                            self.load_union_column(&snap_ranges, &mut loaded_columns, &expr.field)?
+                        };
+                        active = filter_mask(
+                            &active,
+                            docs,
+                            lazy_texts.as_deref(),
+                            expr,
+                            projection,
+                            col.as_ref(),
+                        )?;
+                    }
                     step_profiles.push(QueryStepProfile {
                         kind: format!("filter:{}", expr.field),
                         input_documents: before,
@@ -400,7 +623,11 @@ impl Engine {
                     });
                 }
                 QueryStep::DocumentIds { ids } => {
-                    active = filter_document_ids(&active, &docs, ids);
+                    active = if let Some(docs) = lazy_docs.as_deref() {
+                        filter_document_ids(&active, docs, ids)
+                    } else {
+                        filter_document_ids_meta(&active, &meta_views, &snap_ranges, ids)?
+                    };
                     step_profiles.push(QueryStepProfile {
                         kind: "document_ids".to_string(),
                         input_documents: before,
@@ -425,17 +652,36 @@ impl Engine {
                             )?;
                         }
                     }
-                    let res = if *line_level {
-                        exact_line_dedupe(
-                            &active,
-                            &docs,
-                            &mut texts,
-                            order_by,
-                            &loaded_columns,
-                            *span_mode,
-                        )?
+                    let res = if !*line_level && !texts_modified && lazy_texts.is_none() {
+                        // Zero-copy mmap exact document deduplication (no String cloning).
+                        let views = ensure_views(&self.store, &mut lazy_views, &plan.snapshot_ids)?;
+                        let docs = ensure_docs(&mut lazy_docs, &meta_views)?;
+                        let mut text_refs: Vec<&str> = Vec::with_capacity(total_docs);
+                        for v in views.iter() {
+                            for i in 0..v.len() {
+                                text_refs.push(v.text(i)?);
+                            }
+                        }
+                        exact_document_dedupe(&active, docs, &text_refs, order_by, &loaded_columns)?
                     } else {
-                        exact_document_dedupe(&active, &docs, &texts, order_by, &loaded_columns)?
+                        let views = ensure_views(&self.store, &mut lazy_views, &plan.snapshot_ids)?;
+                        let docs = ensure_docs(&mut lazy_docs, &meta_views)?;
+                        let texts = ensure_texts(&mut lazy_texts, views)?;
+                        if *line_level {
+                            if *span_mode {
+                                texts_modified = true;
+                            }
+                            exact_line_dedupe(
+                                &active,
+                                docs,
+                                texts,
+                                order_by,
+                                &loaded_columns,
+                                *span_mode,
+                            )?
+                        } else {
+                            exact_document_dedupe(&active, docs, texts, order_by, &loaded_columns)?
+                        }
                     };
                     active = res.kept;
                     dropped_duplicates.extend(res.dropped_to_kept);
@@ -467,14 +713,17 @@ impl Engine {
                             )?;
                         }
                     }
+                    let views = ensure_views(&self.store, &mut lazy_views, &plan.snapshot_ids)?;
+                    let docs = ensure_docs(&mut lazy_docs, &meta_views)?;
+                    let texts = ensure_texts(&mut lazy_texts, views)?;
                     let res = if index_name == "dupekit.exact_candidates" {
-                        exact_document_dedupe(&active, &docs, &texts, order_by, &loaded_columns)?
+                        exact_document_dedupe(&active, docs, texts, order_by, &loaded_columns)?
                     } else if index_name == "dupekit.lsh" {
                         let thresh = threshold.unwrap_or(0.8);
                         minhash_lsh_dedupe(
                             &active,
-                            &docs,
-                            &texts,
+                            docs,
+                            texts,
                             MinHashConfig::default(),
                             thresh,
                             order_by,
@@ -513,11 +762,14 @@ impl Engine {
                             )?;
                         }
                     }
+                    let views = ensure_views(&self.store, &mut lazy_views, &plan.snapshot_ids)?;
+                    let docs = ensure_docs(&mut lazy_docs, &meta_views)?;
+                    let texts = ensure_texts(&mut lazy_texts, views)?;
                     let res = match algorithm.as_str() {
                         "jaccard" => similarity_jaccard_dedupe(
                             &active,
-                            &docs,
-                            &texts,
+                            docs,
+                            texts,
                             if *n == 0 { 5 } else { *n },
                             *threshold,
                             order_by,
@@ -544,8 +796,8 @@ impl Engine {
                             };
                             similarity_cosine_dedupe(
                                 &active,
-                                &docs,
-                                &texts,
+                                docs,
+                                texts,
                                 &values,
                                 *threshold,
                                 order_by,
@@ -567,20 +819,37 @@ impl Engine {
                     });
                 }
             }
+            emit_progress(
+                progress,
+                "query",
+                (step_idx + 1) as u64,
+                Some(total_steps),
+                format!("step {} retained {} documents", step_idx + 1, active.len()),
+            );
         }
 
         if let Some(decontam) = &plan.decontaminate {
             let before = active.len();
+            let views = ensure_views(&self.store, &mut lazy_views, &plan.snapshot_ids)?;
+            let docs = ensure_docs(&mut lazy_docs, &meta_views)?;
+            let texts = ensure_texts(&mut lazy_texts, views)?;
             let ref_view = self.load_snapshot(&decontam.reference_snapshot_id)?;
+            let ref_docs = ref_view.meta.to_docs_vec()?;
             let ref_texts: Result<Vec<String>> = (0..ref_view.len())
                 .map(|i| Ok(ref_view.text(i)?.to_string()))
                 .collect();
             let ref_texts = ref_texts?;
+            if matches!(
+                decontam.granularity,
+                crate::decontaminate::RemovalUnit::Span
+            ) {
+                texts_modified = true;
+            }
             let res = decontaminate(
                 &active,
-                &docs,
-                &mut texts,
-                &ref_view.docs,
+                docs,
+                texts,
+                &ref_docs,
                 &ref_texts,
                 decontam.algorithm,
                 decontam.granularity,
@@ -593,64 +862,92 @@ impl Engine {
                 input_documents: before,
                 output_documents: active.len(),
             });
+            emit_progress(
+                progress,
+                "query",
+                total_steps,
+                Some(total_steps),
+                format!("decontamination retained {} documents", active.len()),
+            );
         }
 
-        // Compute numeric summaries for all loaded numeric columns plus intrinsic bytes/characters.
+        // Compute numeric summaries & totals directly from flat mmap arrays when unmodified.
         let mut field_summaries = BTreeMap::new();
-        let byte_col = ColumnData::Uint64(texts.iter().map(|t| Some(t.len() as u64)).collect());
-        let char_col = ColumnData::Uint64(
-            texts
-                .iter()
-                .map(|t| Some(t.chars().count() as u64))
-                .collect(),
-        );
-        field_summaries.insert(
-            "text.bytes".to_string(),
-            summarize_numeric(&byte_col, &active)?,
-        );
-        field_summaries.insert(
-            "text.characters".to_string(),
-            summarize_numeric(&char_col, &active)?,
-        );
+        let (output_bytes, output_characters, modified_texts) = if !texts_modified {
+            if single_snapshot {
+                let (byte_sum, total_b) =
+                    summarize_u64_le_bytes(&active, meta_views[0].byte_lens_le());
+                let (char_sum, total_c) =
+                    summarize_u64_le_bytes(&active, meta_views[0].char_lens_le());
+                field_summaries.insert("text.bytes".to_string(), byte_sum);
+                field_summaries.insert("text.characters".to_string(), char_sum);
+                (total_b, total_c, HashMap::new())
+            } else {
+                let (byte_sum, char_sum, total_b, total_c) =
+                    summarize_union_lengths(&active, &meta_views, &snap_ranges);
+                field_summaries.insert("text.bytes".to_string(), byte_sum);
+                field_summaries.insert("text.characters".to_string(), char_sum);
+                (total_b, total_c, HashMap::new())
+            }
+        } else {
+            let texts = lazy_texts.as_ref().expect("modified texts must exist");
+            let views = ensure_views(&self.store, &mut lazy_views, &plan.snapshot_ids)?;
+            let mut total_b = 0u64;
+            let mut total_c = 0u64;
+            let mut mod_map = HashMap::new();
+            let mut b_vals = Vec::with_capacity(texts.len());
+            let mut c_vals = Vec::with_capacity(texts.len());
+            for t in texts {
+                b_vals.push(Some(t.len() as u64));
+                c_vals.push(Some(t.chars().count() as u64));
+            }
+            for row in active.iter() {
+                let idx = row as usize;
+                let t = &texts[idx];
+                total_b += t.len() as u64;
+                total_c += t.chars().count() as u64;
+                let (s_idx, local) = resolve_ordinal(&snap_ranges, idx);
+                if views[s_idx].text(local)? != t.as_str() {
+                    mod_map.insert(row, t.clone());
+                }
+            }
+            field_summaries.insert(
+                "text.bytes".to_string(),
+                summarize_numeric(&ColumnData::Uint64(b_vals), &active)?,
+            );
+            field_summaries.insert(
+                "text.characters".to_string(),
+                summarize_numeric(&ColumnData::Uint64(c_vals), &active)?,
+            );
+            (total_b, total_c, mod_map)
+        };
+
+        for (name, mapped) in &mapped_columns {
+            if mapped.is_numeric() {
+                field_summaries.insert(name.clone(), mapped.summarize_numeric(&active));
+            }
+        }
         for (name, col) in &loaded_columns {
-            if matches!(
-                col,
-                ColumnData::Int64(_) | ColumnData::Uint64(_) | ColumnData::Float64(_)
-            ) {
+            if !field_summaries.contains_key(name)
+                && matches!(
+                    col,
+                    ColumnData::Int64(_) | ColumnData::Uint64(_) | ColumnData::Float64(_)
+                )
+            {
                 field_summaries.insert(name.clone(), summarize_numeric(col, &active)?);
             }
         }
 
-        let mut out_docs = Vec::with_capacity(active.len() as usize);
-        let mut out_texts = Vec::with_capacity(active.len() as usize);
-        let mut out_ordinals = Vec::with_capacity(active.len() as usize);
-        let mut output_bytes = 0u64;
-        let mut output_characters = 0u64;
-
-        for row in active.iter() {
-            let idx = row as usize;
-            let text = texts[idx].clone();
-            let bytes_len = text.len() as u64;
-            let chars_len = text.chars().count() as u64;
-            output_bytes += bytes_len;
-            output_characters += chars_len;
-            let mut meta = docs[idx].clone();
-            meta.byte_len = bytes_len;
-            meta.char_len = chars_len;
-            out_docs.push(meta);
-            out_texts.push(text);
-            out_ordinals.push(source_ordinals[idx].clone());
-        }
-
-        let result = QueryExecutionResult {
+        let stored = StoredQuery {
             query_id: query_id.clone(),
             snapshot_ids: plan.snapshot_ids.clone(),
-            docs: out_docs,
-            texts: out_texts,
-            source_ordinals: out_ordinals,
+            active,
             profile: QueryProfile {
                 input_documents,
-                output_documents: active.len(),
+                output_documents: step_profiles
+                    .last()
+                    .map(|s| s.output_documents)
+                    .unwrap_or(input_documents),
                 output_bytes,
                 output_characters,
                 steps: step_profiles,
@@ -659,27 +956,136 @@ impl Engine {
             dropped_duplicates,
             contamination,
             retained_ranges,
+            modified_texts,
         };
 
         if !self.store.is_read_only() {
             let plan_json = serde_json::to_string(plan)?;
-            let res_bytes = serde_json::to_vec(&result)?;
+            let res_bytes = stored.to_binary()?;
             let res_blob = self.store.blobs().put(&res_bytes)?;
             self.store.put_query(&query_id, &plan_json, &res_blob)?;
         }
 
-        Ok(result)
+        Ok(stored)
     }
 
-    pub fn load_query_result(&self, query_id: &str) -> Result<QueryExecutionResult> {
+    fn filter_single_snapshot_fast(
+        &self,
+        active: &RoaringBitmap,
+        meta: &SnapshotMetaView,
+        snap_id: &str,
+        expr: &crate::ir::FilterExpr,
+        projection: &FieldProjection,
+        mapped_cache: &mut HashMap<String, MappedColumn>,
+    ) -> Result<RoaringBitmap> {
+        match expr.field.as_str() {
+            "text.bytes" => filter_u64_le_bytes(active, meta.byte_lens_le(), expr),
+            "text.characters" => filter_u64_le_bytes(active, meta.char_lens_le(), expr),
+            "object.uri" => {
+                expr.validate()?;
+                let rhs = match &expr.value {
+                    ScalarValue::Text(s) => s.as_str(),
+                    _ => {
+                        return Err(CoreError::InvalidArgument(
+                            "expected string comparison value".into(),
+                        ));
+                    }
+                };
+                let mut matched = Vec::new();
+                for row in active.iter() {
+                    if compare_str(meta.source_key(row as usize)?, expr.op, rhs) {
+                        matched.push(row);
+                    }
+                }
+                Ok(RoaringBitmap::from_sorted_iter(matched).unwrap())
+            }
+            "source.corpus_id" => {
+                expr.validate()?;
+                let rhs = match &expr.value {
+                    ScalarValue::Text(s) => s.as_str(),
+                    _ => {
+                        return Err(CoreError::InvalidArgument(
+                            "expected string comparison value".into(),
+                        ));
+                    }
+                };
+                let mut matched = Vec::new();
+                for row in active.iter() {
+                    if compare_str(meta.corpus_id(row as usize)?, expr.op, rhs) {
+                        matched.push(row);
+                    }
+                }
+                Ok(RoaringBitmap::from_sorted_iter(matched).unwrap())
+            }
+            field_name => {
+                if !mapped_cache.contains_key(field_name) {
+                    let loaded = match MappedColumn::load(&self.store, snap_id, field_name)? {
+                        Some(m) => m,
+                        None if field_name.starts_with("datatrove.") => {
+                            self.compute_text_stats_columns(snap_id)?;
+                            MappedColumn::load(&self.store, snap_id, field_name)?.ok_or_else(
+                                || {
+                                    CoreError::NotFound(format!(
+                                        "enrichment column {field_name:?} not found"
+                                    ))
+                                },
+                            )?
+                        }
+                        None => {
+                            return Err(CoreError::NotFound(format!(
+                                "enrichment column {field_name:?} has not been computed for this snapshot"
+                            )));
+                        }
+                    };
+                    mapped_cache.insert(field_name.to_string(), loaded);
+                }
+                mapped_cache[field_name].filter_mask(active, expr, projection)
+            }
+        }
+    }
+
+    pub fn load_stored_query(&self, query_id: &str) -> Result<StoredQuery> {
         let (_, result_blob) = self
             .store
             .get_query(query_id)?
             .ok_or_else(|| CoreError::NotFound(format!("query {query_id} not found")))?;
-        let bytes = self.store.blobs().get_bytes(&result_blob)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let blob = self.store.blobs().get_mmap(&result_blob)?;
+        StoredQuery::from_bytes(blob.as_bytes())
     }
 
+    pub fn load_query_summary(&self, query_id: &str) -> Result<QuerySummary> {
+        Ok(self.load_stored_query(query_id)?.summary())
+    }
+
+    /// Return on-demand `{doc_id -> (source_key, corpus_id)}` provenance map for a query.
+    pub fn query_provenance(&self, query_id: &str) -> Result<HashMap<String, (String, String)>> {
+        let stored = self.load_stored_query(query_id)?;
+        let mut meta_views = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut snap_ranges = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut total = 0usize;
+        for snap_id in &stored.snapshot_ids {
+            let mv = self.load_snapshot_meta(snap_id)?;
+            let start = total;
+            total += mv.len();
+            snap_ranges.push((snap_id.clone(), start, total));
+            meta_views.push(mv);
+        }
+        let mut out = HashMap::with_capacity(stored.active.len() as usize);
+        for row in stored.active.iter() {
+            let (s_idx, local) = resolve_ordinal(&snap_ranges, row as usize);
+            let mv = &meta_views[s_idx];
+            out.insert(
+                mv.id(local)?.to_string(),
+                (
+                    mv.source_key(local)?.to_string(),
+                    mv.corpus_id(local)?.to_string(),
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    /// O(limit) paginated preview using `RoaringBitmap::select` directly against mmap'd snapshots.
     pub fn query_preview(
         &self,
         query_id: &str,
@@ -697,24 +1103,50 @@ impl Engine {
                 "max_characters must not exceed 1000000".to_string(),
             ));
         }
-        let res = self.load_query_result(query_id)?;
-        if limit == 0 || offset >= res.docs.len() {
+        let stored = self.load_stored_query(query_id)?;
+        let active_len = stored.active.len() as usize;
+        if limit == 0 || offset >= active_len {
             return Ok(Vec::new());
         }
-        let end = (offset + limit).min(res.docs.len());
+        let mut views = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut snap_ranges = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut total = 0usize;
+        for snap_id in &stored.snapshot_ids {
+            let v = self.load_snapshot(snap_id)?;
+            let start = total;
+            total += v.len();
+            snap_ranges.push((snap_id.clone(), start, total));
+            views.push(v);
+        }
+
+        let end = (offset + limit).min(active_len);
         let mut out = Vec::with_capacity(end - offset);
-        for idx in offset..end {
-            let meta = &res.docs[idx];
-            let (snippet, truncated) = truncate_chars(&res.texts[idx], max_characters);
+        for rank in offset..end {
+            let global_ord = stored
+                .active
+                .select(rank as u32)
+                .ok_or_else(|| CoreError::Integrity("roaring select out of bounds".into()))?;
+            let (s_idx, local) = resolve_ordinal(&snap_ranges, global_ord as usize);
+            let view = &views[s_idx];
+            let full_text = match stored.modified_texts.get(&global_ord) {
+                Some(t) => t.as_str(),
+                None => view.text(local)?,
+            };
+            let (snippet, truncated) = truncate_chars(full_text, max_characters);
+            let (bytes, characters) = if stored.modified_texts.contains_key(&global_ord) {
+                (full_text.len() as u64, full_text.chars().count() as u64)
+            } else {
+                (view.meta.byte_len(local), view.meta.char_len(local))
+            };
             out.push(PreviewDocument {
-                ordinal: idx,
-                id: meta.id.clone(),
-                corpus_id: meta.corpus_id.clone(),
-                source_key: meta.source_key.clone(),
+                ordinal: rank,
+                id: view.meta.id(local)?.to_string(),
+                corpus_id: view.meta.corpus_id(local)?.to_string(),
+                source_key: view.meta.source_key(local)?.to_string(),
                 text: snippet,
                 truncated,
-                bytes: meta.byte_len,
-                characters: meta.char_len,
+                bytes,
+                characters,
             });
         }
         Ok(out)
@@ -726,6 +1158,15 @@ impl Engine {
         &self,
         request: &MixRequest,
         tokenizer: &CoreTokenizer,
+    ) -> Result<MixResult> {
+        self.plan_and_pack_mixture_with_progress(request, tokenizer, None)
+    }
+
+    pub fn plan_and_pack_mixture_with_progress(
+        &self,
+        request: &MixRequest,
+        tokenizer: &CoreTokenizer,
+        progress: Option<ProgressCallback<'_>>,
     ) -> Result<MixResult> {
         request.splits.validate()?;
         request.packing.validate()?;
@@ -753,18 +1194,72 @@ impl Engine {
 
         if let Some((_, resolved_json)) = self.store.get_mixture(&mix_id)? {
             let cached: MixResult = serde_json::from_str(&resolved_json)?;
+            emit_progress(
+                progress,
+                "mix",
+                cached.candidates.len() as u64,
+                Some(cached.candidates.len() as u64),
+                "reused cached mixture",
+            );
             return Ok(cached);
         }
 
-        let query = self.load_query_result(&request.query_id)?;
-        let all_tokens = tokenizer.encode_batch_parallel(&query.texts)?;
+        let stored = self.load_stored_query(&request.query_id)?;
+        let mut views = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut snap_ranges = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut total_union = 0usize;
+        for snap_id in &stored.snapshot_ids {
+            let v = self.load_snapshot(snap_id)?;
+            let start = total_union;
+            total_union += v.len();
+            snap_ranges.push((snap_id.clone(), start, total_union));
+            views.push(v);
+        }
+
+        let active_count = stored.active.len() as usize;
+        emit_progress(
+            progress,
+            "tokenize",
+            0,
+            Some(active_count as u64),
+            format!("tokenizing {active_count} retained documents"),
+        );
+
+        let mut docs: Vec<DocumentMeta> = Vec::with_capacity(active_count);
+        let mut texts: Vec<String> = Vec::with_capacity(active_count);
+        let mut source_ordinals: Vec<(String, usize)> = Vec::with_capacity(active_count);
+        for global_ord in stored.active.iter() {
+            let (s_idx, local) = resolve_ordinal(&snap_ranges, global_ord as usize);
+            let view = &views[s_idx];
+            let mut meta = view.doc_meta(local)?;
+            let text = match stored.modified_texts.get(&global_ord) {
+                Some(t) => {
+                    meta.byte_len = t.len() as u64;
+                    meta.char_len = t.chars().count() as u64;
+                    t.clone()
+                }
+                None => view.text(local)?.to_string(),
+            };
+            docs.push(meta);
+            texts.push(text);
+            source_ordinals.push((stored.snapshot_ids[s_idx].clone(), local));
+        }
+
+        let all_tokens = tokenizer.encode_batch_parallel(&texts)?;
+        emit_progress(
+            progress,
+            "tokenize",
+            active_count as u64,
+            Some(active_count as u64),
+            format!("tokenized {active_count} documents"),
+        );
 
         // Partition query documents into train / validation / test by captured content digest.
         let mut split_indices: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
         for split in SplitName::ALL {
             split_indices.insert(split.as_str(), Vec::new());
         }
-        for (i, doc) in query.docs.iter().enumerate() {
+        for (i, doc) in docs.iter().enumerate() {
             let content_bytes = from_hex(&doc.content_hash)?;
             let split = content_split(&content_bytes, &request.splits);
             split_indices.get_mut(split.as_str()).unwrap().push(i);
@@ -772,7 +1267,12 @@ impl Engine {
 
         // Resolve domain labels for training split documents.
         let train_indices = &split_indices["train"];
-        let labels = self.resolve_domain_labels(&query, &request.domains)?;
+        let labels = self.resolve_domain_labels(
+            &stored.snapshot_ids,
+            &docs,
+            &source_ordinals,
+            &request.domains,
+        )?;
 
         let mut domain_docs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut inventory: BTreeMap<String, u64> = BTreeMap::new();
@@ -847,9 +1347,15 @@ impl Engine {
             vec![natural]
         };
 
-        let doc_ids: Vec<String> = query.docs.iter().map(|d| d.id.clone()).collect();
+        let tokenizer_blob = match tokenizer.raw_json_bytes() {
+            Some(bytes) => Some(self.store.blobs().put(bytes)?),
+            None => None,
+        };
+
+        let doc_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
         let doc_lengths: Vec<usize> = all_tokens.iter().map(Vec::len).collect();
         let single_domain = inventory.values().filter(|&&v| v > 0).count() == 1;
+        let total_candidates = candidate_weights.len() as u64;
 
         let mut candidates = Vec::with_capacity(candidate_weights.len());
         for (cand_idx, weights) in candidate_weights.into_iter().enumerate() {
@@ -900,11 +1406,11 @@ impl Engine {
                             .iter()
                             .map(|&(idx, take)| PackOccurrence {
                                 doc_ordinal: idx as u32,
-                                doc_id: &query.docs[idx].id,
-                                corpus_id: &query.docs[idx].corpus_id,
+                                doc_id: &docs[idx].id,
+                                corpus_id: &docs[idx].corpus_id,
                                 stratum: Some(&labels[idx]),
-                                byte_len: query.docs[idx].byte_len,
-                                char_len: query.docs[idx].char_len,
+                                byte_len: docs[idx].byte_len,
+                                char_len: docs[idx].char_len,
                                 tokens: &all_tokens[idx][..take],
                             })
                             .collect();
@@ -915,11 +1421,11 @@ impl Engine {
                             .iter()
                             .map(|&idx| PackOccurrence {
                                 doc_ordinal: idx as u32,
-                                doc_id: &query.docs[idx].id,
-                                corpus_id: &query.docs[idx].corpus_id,
+                                doc_id: &docs[idx].id,
+                                corpus_id: &docs[idx].corpus_id,
                                 stratum: Some(&labels[idx]),
-                                byte_len: query.docs[idx].byte_len,
-                                char_len: query.docs[idx].char_len,
+                                byte_len: docs[idx].byte_len,
+                                char_len: docs[idx].char_len,
                                 tokens: &all_tokens[idx],
                             })
                             .collect();
@@ -950,6 +1456,7 @@ impl Engine {
                     query_id: request.query_id.clone(),
                     sequence_length: request.packing.sequence_length,
                     tokenizer_digest: tokenizer_digest.clone(),
+                    tokenizer_blob: tokenizer_blob.clone(),
                     total_profile,
                     split_ranges,
                     split_profiles,
@@ -960,7 +1467,7 @@ impl Engine {
                 let tokens_blob = self.store.blobs().put(&concat_tokens_le)?;
                 let attention_blob = self.store.blobs().put(&concat_attention)?;
                 let loss_blob = self.store.blobs().put(&concat_loss)?;
-                let spans_bytes = serde_json::to_vec(&concat_spans)?;
+                let spans_bytes = encode_spans_binary(&concat_spans);
                 let spans_blob = self.store.blobs().put(&spans_bytes)?;
                 let meta_json = serde_json::to_string(&meta)?;
 
@@ -981,6 +1488,13 @@ impl Engine {
                 weights,
                 token_allocations: alloc,
             });
+            emit_progress(
+                progress,
+                "pack",
+                (cand_idx + 1) as u64,
+                Some(total_candidates),
+                format!("packed candidate {}/{}", cand_idx + 1, total_candidates),
+            );
         }
 
         let result = MixResult {
@@ -1027,8 +1541,125 @@ impl Engine {
             .store
             .get_dataset(dataset_id)?
             .ok_or_else(|| CoreError::NotFound(format!("dataset {dataset_id} not found")))?;
-        let bytes = self.store.blobs().get_bytes(&rec.spans_blob)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let blob = self.store.blobs().get_mmap(&rec.spans_blob)?;
+        decode_spans_binary(blob.as_bytes())
+    }
+
+    fn load_dataset_tokenizer(&self, meta: &DatasetMetadata) -> Result<CoreTokenizer> {
+        match &meta.tokenizer_blob {
+            Some(blob_id) => {
+                let blob = self.store.blobs().get_mmap(blob_id)?;
+                CoreTokenizer::from_hf_json_bytes(blob.as_bytes())
+            }
+            None => Ok(CoreTokenizer::byte()),
+        }
+    }
+
+    /// Decode token IDs using the exact tokenizer persisted with `dataset_id`.
+    pub fn decode_dataset_tokens(&self, dataset_id: &str, tokens: &[u32]) -> Result<String> {
+        let meta = self.dataset_metadata(dataset_id)?;
+        let tokenizer = self.load_dataset_tokenizer(&meta)?;
+        tokenizer.decode(tokens)
+    }
+
+    /// Lazily reconstruct exact per-token UTF-8 byte-range provenance for one packed sequence.
+    /// Only loads and re-encodes the specific documents referenced by that sequence's spans.
+    pub fn sequence_token_ranges(
+        &self,
+        dataset_id: &str,
+        sequence_ordinal: usize,
+    ) -> Result<Vec<TokenByteRange>> {
+        let meta = self.dataset_metadata(dataset_id)?;
+        let reader = self.open_shard_reader(dataset_id)?;
+        if sequence_ordinal >= reader.num_sequences() {
+            return Err(CoreError::InvalidArgument(format!(
+                "sequence ordinal {sequence_ordinal} out of bounds ({})",
+                reader.num_sequences()
+            )));
+        }
+        let tok_bytes = reader.sequence_token_bytes(sequence_ordinal)?;
+        let seq_tokens: Vec<u32> = tok_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        let all_spans = self.dataset_spans(dataset_id)?;
+        let seq_spans = all_spans
+            .get(sequence_ordinal)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut out: Vec<TokenByteRange> = seq_tokens
+            .iter()
+            .enumerate()
+            .map(|(position, &token_id)| TokenByteRange {
+                position,
+                token_id,
+                document_id: None,
+                start_byte: None,
+                end_byte: None,
+            })
+            .collect();
+
+        if seq_spans.is_empty() {
+            return Ok(out);
+        }
+
+        let tokenizer = self.load_dataset_tokenizer(&meta)?;
+        let stored = self.load_stored_query(&meta.query_id)?;
+        let mut views = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut snap_ranges = Vec::with_capacity(stored.snapshot_ids.len());
+        let mut total = 0usize;
+        for snap_id in &stored.snapshot_ids {
+            let v = self.load_snapshot(snap_id)?;
+            let start = total;
+            total += v.len();
+            snap_ranges.push((snap_id.clone(), start, total));
+            views.push(v);
+        }
+
+        // Cache lazy offset encodings per unique document ordinal appearing in this sequence.
+        let mut doc_offsets: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+        for span in seq_spans {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                doc_offsets.entry(span.doc_ordinal)
+            {
+                let global_ord = stored.active.select(span.doc_ordinal).ok_or_else(|| {
+                    CoreError::Integrity(format!(
+                        "span doc_ordinal {} out of query active bitmap",
+                        span.doc_ordinal
+                    ))
+                })?;
+                let (s_idx, local) = resolve_ordinal(&snap_ranges, global_ord as usize);
+                let text = match stored.modified_texts.get(&global_ord) {
+                    Some(t) => t.as_str(),
+                    None => views[s_idx].text(local)?,
+                };
+                let (_ids, offsets) = tokenizer.encode_with_byte_offsets(text)?;
+                entry.insert(offsets);
+            }
+
+            let offsets = &doc_offsets[&span.doc_ordinal];
+            let doc_start = span.doc_token_start as usize;
+            let seq_start = span.seq_pos as usize;
+            let len = span.len as usize;
+            for k in 0..len {
+                let pos = seq_start + k;
+                if pos >= out.len() {
+                    break;
+                }
+                let (start_b, end_b) = offsets
+                    .get(doc_start + k)
+                    .copied()
+                    .map(|(s, e)| (Some(s), Some(e)))
+                    .unwrap_or((None, None));
+                out[pos].document_id = Some(span.doc_id.clone());
+                out[pos].start_byte = start_b;
+                out[pos].end_byte = end_b;
+            }
+        }
+
+        Ok(out)
     }
 
     /// Compute and persist all 16 native Rust `datatrove.*` text statistics columns for a snapshot.
@@ -1088,14 +1719,15 @@ impl Engine {
 
     fn resolve_domain_labels(
         &self,
-        query: &QueryExecutionResult,
+        snapshot_ids: &[String],
+        docs: &[DocumentMeta],
+        source_ordinals: &[(String, usize)],
         domains: &DomainSpec,
     ) -> Result<Vec<String>> {
         match domains {
-            DomainSpec::CorpusId => Ok(query.docs.iter().map(|d| d.corpus_id.clone()).collect()),
-            DomainSpec::ObjectUri => Ok(query.docs.iter().map(|d| d.source_key.clone()).collect()),
-            DomainSpec::Assignments(map) => query
-                .docs
+            DomainSpec::CorpusId => Ok(docs.iter().map(|d| d.corpus_id.clone()).collect()),
+            DomainSpec::ObjectUri => Ok(docs.iter().map(|d| d.source_key.clone()).collect()),
+            DomainSpec::Assignments(map) => docs
                 .iter()
                 .map(|d| {
                     map.get(&d.id).cloned().ok_or_else(|| {
@@ -1108,7 +1740,7 @@ impl Engine {
                 .collect(),
             DomainSpec::ColumnTopClass(field_name) => {
                 let mut col_cache: HashMap<&str, Vec<Option<String>>> = HashMap::new();
-                for snap_id in &query.snapshot_ids {
+                for snap_id in snapshot_ids {
                     let col = self.load_column(snap_id, field_name)?.ok_or_else(|| {
                         CoreError::NotFound(format!(
                             "domain column {field_name:?} not computed for snapshot {snap_id}"
@@ -1116,8 +1748,7 @@ impl Engine {
                     })?;
                     col_cache.insert(snap_id.as_str(), col.top_class_labels()?);
                 }
-                query
-                    .source_ordinals
+                source_ordinals
                     .iter()
                     .map(|(snap_id, ord)| {
                         col_cache[snap_id.as_str()][*ord].clone().ok_or_else(|| {
@@ -1129,6 +1760,233 @@ impl Engine {
                     .collect()
             }
         }
+    }
+}
+
+fn resolve_ordinal(snap_ranges: &[(String, usize, usize)], global_ord: usize) -> (usize, usize) {
+    for (s_idx, &(_, start, end)) in snap_ranges.iter().enumerate() {
+        if global_ord >= start && global_ord < end {
+            return (s_idx, global_ord - start);
+        }
+    }
+    unreachable!("global ordinal {global_ord} out of snapshot ranges")
+}
+
+fn ensure_views<'a>(
+    store: &Store,
+    slot: &'a mut Option<Vec<SnapshotView>>,
+    snapshot_ids: &[String],
+) -> Result<&'a Vec<SnapshotView>> {
+    if slot.is_none() {
+        let mut views = Vec::with_capacity(snapshot_ids.len());
+        for snap_id in snapshot_ids {
+            views.push(SnapshotView::load(store, snap_id)?);
+        }
+        *slot = Some(views);
+    }
+    Ok(slot.as_ref().unwrap())
+}
+
+fn ensure_docs<'a>(
+    slot: &'a mut Option<Vec<DocumentMeta>>,
+    meta_views: &[SnapshotMetaView],
+) -> Result<&'a Vec<DocumentMeta>> {
+    if slot.is_none() {
+        let total: usize = meta_views.iter().map(SnapshotMetaView::len).sum();
+        let mut docs = Vec::with_capacity(total);
+        for mv in meta_views {
+            for i in 0..mv.len() {
+                docs.push(mv.doc_meta(i)?);
+            }
+        }
+        *slot = Some(docs);
+    }
+    Ok(slot.as_ref().unwrap())
+}
+
+fn ensure_texts<'a>(
+    slot: &'a mut Option<Vec<String>>,
+    views: &[SnapshotView],
+) -> Result<&'a mut Vec<String>> {
+    if slot.is_none() {
+        let total: usize = views.iter().map(SnapshotView::len).sum();
+        let mut texts = Vec::with_capacity(total);
+        for v in views {
+            for i in 0..v.len() {
+                texts.push(v.text(i)?.to_string());
+            }
+        }
+        *slot = Some(texts);
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
+fn filter_union_intrinsic(
+    active: &RoaringBitmap,
+    meta_views: &[SnapshotMetaView],
+    snap_ranges: &[(String, usize, usize)],
+    expr: &crate::ir::FilterExpr,
+) -> Result<RoaringBitmap> {
+    expr.validate()?;
+    let mut matched = Vec::new();
+    match expr.field.as_str() {
+        "text.bytes" | "text.characters" => {
+            let is_bytes = expr.field == "text.bytes";
+            let rhs = match expr.value {
+                ScalarValue::Int(n) => n as f64,
+                ScalarValue::Uint(n) => n as f64,
+                ScalarValue::Float(f) => f,
+                _ => {
+                    return Err(CoreError::InvalidArgument(
+                        "expected numeric comparison value".into(),
+                    ));
+                }
+            };
+            for row in active.iter() {
+                let (s_idx, local) = resolve_ordinal(snap_ranges, row as usize);
+                let lhs = if is_bytes {
+                    meta_views[s_idx].byte_len(local) as f64
+                } else {
+                    meta_views[s_idx].char_len(local) as f64
+                };
+                if compare_f64(lhs, expr.op, rhs) {
+                    matched.push(row);
+                }
+            }
+        }
+        "object.uri" | "source.corpus_id" => {
+            let is_uri = expr.field == "object.uri";
+            let rhs = match &expr.value {
+                ScalarValue::Text(s) => s.as_str(),
+                _ => {
+                    return Err(CoreError::InvalidArgument(
+                        "expected string comparison value".into(),
+                    ));
+                }
+            };
+            for row in active.iter() {
+                let (s_idx, local) = resolve_ordinal(snap_ranges, row as usize);
+                let lhs = if is_uri {
+                    meta_views[s_idx].source_key(local)?
+                } else {
+                    meta_views[s_idx].corpus_id(local)?
+                };
+                if compare_str(lhs, expr.op, rhs) {
+                    matched.push(row);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(RoaringBitmap::from_sorted_iter(matched).unwrap())
+}
+
+fn filter_document_ids_meta(
+    active: &RoaringBitmap,
+    meta_views: &[SnapshotMetaView],
+    snap_ranges: &[(String, usize, usize)],
+    ids: &[String],
+) -> Result<RoaringBitmap> {
+    let wanted: AHashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut matched = Vec::new();
+    for row in active.iter() {
+        let (s_idx, local) = resolve_ordinal(snap_ranges, row as usize);
+        if wanted.contains(meta_views[s_idx].id(local)?) {
+            matched.push(row);
+        }
+    }
+    Ok(RoaringBitmap::from_sorted_iter(matched).unwrap())
+}
+
+fn summarize_union_lengths(
+    active: &RoaringBitmap,
+    meta_views: &[SnapshotMetaView],
+    snap_ranges: &[(String, usize, usize)],
+) -> (NumericSummary, NumericSummary, u64, u64) {
+    let mut count = 0u64;
+    let mut total_b = 0u64;
+    let mut total_c = 0u64;
+    let mut min_b = f64::INFINITY;
+    let mut max_b = f64::NEG_INFINITY;
+    let mut sum_b = 0.0f64;
+    let mut sum_sq_b = 0.0f64;
+    let mut min_c = f64::INFINITY;
+    let mut max_c = f64::NEG_INFINITY;
+    let mut sum_c = 0.0f64;
+    let mut sum_sq_c = 0.0f64;
+
+    for row in active.iter() {
+        let (s_idx, local) = resolve_ordinal(snap_ranges, row as usize);
+        let b = meta_views[s_idx].byte_len(local);
+        let c = meta_views[s_idx].char_len(local);
+        count += 1;
+        total_b += b;
+        total_c += c;
+        let bf = b as f64;
+        min_b = min_b.min(bf);
+        max_b = max_b.max(bf);
+        sum_b += bf;
+        sum_sq_b += bf * bf;
+        let cf = c as f64;
+        min_c = min_c.min(cf);
+        max_c = max_c.max(cf);
+        sum_c += cf;
+        sum_sq_c += cf * cf;
+    }
+
+    let make = |min: f64, max: f64, sum: f64, sum_sq: f64| -> NumericSummary {
+        if count == 0 {
+            NumericSummary {
+                count: 0,
+                nulls: 0,
+                min: None,
+                max: None,
+                mean: None,
+                stddev: None,
+            }
+        } else {
+            let mean = sum / count as f64;
+            let var = (sum_sq / count as f64 - mean * mean).max(0.0);
+            NumericSummary {
+                count,
+                nulls: 0,
+                min: Some(min),
+                max: Some(max),
+                mean: Some(mean),
+                stddev: Some(var.sqrt()),
+            }
+        }
+    };
+
+    (
+        make(min_b, max_b, sum_b, sum_sq_b),
+        make(min_c, max_c, sum_c, sum_sq_c),
+        total_b,
+        total_c,
+    )
+}
+
+#[inline]
+fn compare_f64(lhs: f64, op: ComparisonOp, rhs: f64) -> bool {
+    match op {
+        ComparisonOp::Eq => lhs == rhs,
+        ComparisonOp::Ne => lhs != rhs,
+        ComparisonOp::Lt => lhs < rhs,
+        ComparisonOp::Le => lhs <= rhs,
+        ComparisonOp::Gt => lhs > rhs,
+        ComparisonOp::Ge => lhs >= rhs,
+    }
+}
+
+#[inline]
+fn compare_str(lhs: &str, op: ComparisonOp, rhs: &str) -> bool {
+    match op {
+        ComparisonOp::Eq => lhs == rhs,
+        ComparisonOp::Ne => lhs != rhs,
+        ComparisonOp::Lt => lhs < rhs,
+        ComparisonOp::Le => lhs <= rhs,
+        ComparisonOp::Gt => lhs > rhs,
+        ComparisonOp::Ge => lhs >= rhs,
     }
 }
 
@@ -1298,6 +2156,7 @@ mod tests {
     use crate::decontaminate::{DecontaminateAlgorithm, DecontaminateSpec, RemovalUnit};
     use crate::ir::{ComparisonOp, FilterExpr, ScalarValue};
     use std::fs;
+    use std::sync::Mutex;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1365,7 +2224,14 @@ mod tests {
             })
             .collect();
 
-        let demo_snap = engine.capture_snapshot("demo", demo_sources, None).unwrap();
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let cb = |ev: &ProgressEvent| {
+            events.lock().unwrap().push(ev.stage.clone());
+        };
+
+        let demo_snap = engine
+            .capture_snapshot_with_progress("demo", demo_sources, None, Some(&cb))
+            .unwrap();
         let bench_snap = engine
             .capture_snapshot("benchmark", bench_sources, None)
             .unwrap();
@@ -1411,8 +2277,9 @@ mod tests {
             }),
         };
 
-        let query = engine.execute_query(&plan).unwrap();
-        // 8 demo speeches -> 1 overlaps benchmark at 13-word threshold, 1 is < 100 chars or low quality
+        let query = engine
+            .execute_query_with_progress(&plan, Some(&cb))
+            .unwrap();
         assert!(query.profile.output_documents > 0);
         assert!(query.profile.output_documents < 8);
         assert!(!query.contamination.is_empty());
@@ -1445,7 +2312,9 @@ mod tests {
             seed: 0,
         };
 
-        let mix = engine.plan_and_pack_mixture(&mix_req, &tokenizer).unwrap();
+        let mix = engine
+            .plan_and_pack_mixture_with_progress(&mix_req, &tokenizer, Some(&cb))
+            .unwrap();
         assert_eq!(mix.candidates.len(), 1);
         let ds_id = &mix.candidates[0].dataset_id;
         let meta = engine.dataset_metadata(ds_id).unwrap();
@@ -1465,6 +2334,27 @@ mod tests {
             active_sum as u64,
             train_profile.content_tokens + train_profile.separator_tokens
         );
+
+        // Verify lazy per-token UTF-8 byte-range provenance works even in a reopened read-only store!
+        let ro = Engine::open(&base, true).unwrap();
+        let ranges = ro.sequence_token_ranges(ds_id, train_range.start).unwrap();
+        assert_eq!(ranges.len(), 2048);
+        let content_ranges: Vec<&TokenByteRange> =
+            ranges.iter().filter(|r| r.document_id.is_some()).collect();
+        assert_eq!(content_ranges.len(), 3);
+        for r in &content_ranges {
+            assert!(r.start_byte.is_some());
+            assert!(r.end_byte.unwrap() > r.start_byte.unwrap());
+        }
+        // Padding tokens have no document provenance.
+        assert!(ranges[2047].document_id.is_none());
+
+        // Verify progress callback received events across capture, query, tokenize, and pack.
+        let stages = events.lock().unwrap();
+        assert!(stages.contains(&"capture".to_string()));
+        assert!(stages.contains(&"query".to_string()));
+        assert!(stages.contains(&"tokenize".to_string()));
+        assert!(stages.contains(&"pack".to_string()));
 
         let _ = fs::remove_dir_all(&base);
     }

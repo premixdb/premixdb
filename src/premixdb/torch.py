@@ -1,10 +1,11 @@
-"""Thin zero-copy PyTorch datasets over Rust mmap shard buffers and Feistel shuffling."""
+"""Thin zero-copy PyTorch datasets over Rust mmap shard buffer views and Feistel shuffling."""
 
 from __future__ import annotations
 
 import sys
+import warnings
 from array import array
-from collections.abc import Iterable, Iterator
+from collections.abc import Buffer, Iterable, Iterator
 
 import torch
 import torch.distributed
@@ -14,31 +15,38 @@ from premixdb import _premixdb_core as _core
 
 
 def _decode_buffers(
-    tokens_raw: bytes,
-    attention_raw: bytes,
-    loss_raw: bytes,
+    tokens_buf: Buffer,
+    attention_buf: Buffer,
+    loss_buf: Buffer,
     sequence_length: int,
     count: int,
 ) -> list[dict[str, torch.Tensor]]:
     if count == 0:
         return []
-    tokens_buf = bytearray(tokens_raw)
+    tok_src: Buffer = tokens_buf
     if sys.byteorder != "little":
-        swapped = array("I", tokens_buf)
+        swapped = array("I", memoryview(tokens_buf).tobytes())
         swapped.byteswap()
-        tokens_buf = bytearray(swapped.tobytes())
-    ids = (
-        torch.frombuffer(tokens_buf, dtype=torch.int32)
-        .to(torch.long)
-        .bitwise_and_(0xFFFFFFFF)
-        .reshape(count, sequence_length)
-    )
-    attention = (
-        torch.frombuffer(bytearray(attention_raw), dtype=torch.uint8)
-        .to(torch.long)
-        .reshape(count, sequence_length)
-    )
-    loss = torch.frombuffer(bytearray(loss_raw), dtype=torch.uint8).reshape(count, sequence_length)
+        tok_src = bytearray(swapped.tobytes())
+    # Read-only mmap views are immediately widened/cloned into fresh tensors; never mutated in place.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="The given buffer is not writable",
+            category=UserWarning,
+        )
+        ids = (
+            torch.frombuffer(tok_src, dtype=torch.int32)
+            .to(torch.long)
+            .bitwise_and_(0xFFFFFFFF)
+            .reshape(count, sequence_length)
+        )
+        attention = (
+            torch.frombuffer(attention_buf, dtype=torch.uint8)
+            .to(torch.long)
+            .reshape(count, sequence_length)
+        )
+        loss = torch.frombuffer(loss_buf, dtype=torch.uint8).reshape(count, sequence_length)
     labels = ids.clone()
     labels[loss == 0] = -100
     return [
@@ -48,7 +56,7 @@ def _decode_buffers(
 
 
 class TorchDataset(Dataset[dict[str, torch.Tensor]]):
-    """Map-style PyTorch dataset backed directly by `_premixdb_core.ShardReader`."""
+    """Map-style PyTorch dataset backed directly by zero-copy `_premixdb_core.ShardReader` views."""
 
     def __init__(
         self,
@@ -86,13 +94,32 @@ class TorchDataset(Dataset[dict[str, torch.Tensor]]):
         return self._start + resolved
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        return self.__getitems__([index])[0]
+        ordinal = self._resolve_index(index)
+        reader = self._open()
+        return _decode_buffers(
+            reader.sequence_token_view(ordinal),
+            reader.sequence_attention_view(ordinal),
+            reader.sequence_loss_view(ordinal),
+            self._sequence_length,
+            1,
+        )[0]
 
     def __getitems__(self, indices: Iterable[int]) -> list[dict[str, torch.Tensor]]:
         ordinals = [self._resolve_index(i) for i in indices]
         if not ordinals:
             return []
         reader = self._open()
+        # Zero-copy fast path for any contiguous range of ordinals (e.g. sequential DataLoader).
+        first = ordinals[0]
+        if all(ord_val == first + offset for offset, ord_val in enumerate(ordinals)):
+            stop = first + len(ordinals)
+            return _decode_buffers(
+                reader.window_token_view(first, stop),
+                reader.window_attention_view(first, stop),
+                reader.window_loss_view(first, stop),
+                self._sequence_length,
+                len(ordinals),
+            )
         tokens = b"".join(reader.sequence_token_bytes(o) for o in ordinals)
         attention = b"".join(reader.sequence_attention_bytes(o) for o in ordinals)
         loss = b"".join(reader.sequence_loss_bytes(o) for o in ordinals)

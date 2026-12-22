@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ahash::AHashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer as HfTokenizer;
@@ -11,6 +12,8 @@ use crate::error::{CoreError, Result};
 use crate::identity::{CanonicalHasher, blake3_hex, to_hex};
 use crate::ir::PackingSpec;
 
+const SPANS_MAGIC: &[u8; 8] = b"PMXSPN1\0";
+
 /// Token IDs paired with their UTF-8 byte `(start, end)` offsets.
 pub type EncodedWithOffsets = (Vec<u32>, Vec<(usize, usize)>);
 
@@ -19,6 +22,7 @@ pub enum CoreTokenizer {
     Byte,
     HuggingFace {
         inner: Box<HfTokenizer>,
+        raw_json: Vec<u8>,
         asset_digest: String,
         definition_digest: String,
     },
@@ -61,9 +65,18 @@ impl CoreTokenizer {
         let definition_digest = to_hex(&h.finish());
         Ok(Self::HuggingFace {
             inner: Box::new(inner),
+            raw_json: data.to_vec(),
             asset_digest,
             definition_digest,
         })
+    }
+
+    /// Return raw tokenizer JSON bytes for HuggingFace tokenizers, or `None` for `Byte`.
+    pub fn raw_json_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Byte => None,
+            Self::HuggingFace { raw_json, .. } => Some(raw_json.as_slice()),
+        }
     }
 
     pub fn definition_digest(&self) -> String {
@@ -150,6 +163,141 @@ pub struct SequenceSpan {
     pub doc_token_start: u32,
     pub seq_pos: u32,
     pub len: u32,
+}
+
+/// Lazily reconstructed UTF-8 byte-range provenance for one token position in a packed sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenByteRange {
+    pub position: usize,
+    pub token_id: u32,
+    pub document_id: Option<String>,
+    pub start_byte: Option<usize>,
+    pub end_byte: Option<usize>,
+}
+
+/// Encode per-sequence span lineage in compact binary `PMXSPN1` format with interned ID tables.
+pub fn encode_spans_binary(spans: &[Vec<SequenceSpan>]) -> Vec<u8> {
+    let mut doc_map: AHashMap<&str, u32> = AHashMap::new();
+    let mut doc_ids: Vec<&str> = Vec::new();
+    let mut corpus_map: AHashMap<&str, u32> = AHashMap::new();
+    let mut corpus_ids: Vec<&str> = Vec::new();
+
+    for seq in spans {
+        for s in seq {
+            if !doc_map.contains_key(s.doc_id.as_str()) {
+                let id = doc_ids.len() as u32;
+                doc_ids.push(s.doc_id.as_str());
+                doc_map.insert(s.doc_id.as_str(), id);
+            }
+            if !corpus_map.contains_key(s.corpus_id.as_str()) {
+                let id = corpus_ids.len() as u32;
+                corpus_ids.push(s.corpus_id.as_str());
+                corpus_map.insert(s.corpus_id.as_str(), id);
+            }
+        }
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(SPANS_MAGIC);
+    buf.extend_from_slice(&(doc_ids.len() as u32).to_le_bytes());
+    for s in &doc_ids {
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    buf.extend_from_slice(&(corpus_ids.len() as u32).to_le_bytes());
+    for s in &corpus_ids {
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    buf.extend_from_slice(&(spans.len() as u32).to_le_bytes());
+    for seq in spans {
+        buf.extend_from_slice(&(seq.len() as u32).to_le_bytes());
+        for s in seq {
+            buf.extend_from_slice(&s.doc_ordinal.to_le_bytes());
+            buf.extend_from_slice(&doc_map[s.doc_id.as_str()].to_le_bytes());
+            buf.extend_from_slice(&corpus_map[s.corpus_id.as_str()].to_le_bytes());
+            buf.extend_from_slice(&s.doc_token_start.to_le_bytes());
+            buf.extend_from_slice(&s.seq_pos.to_le_bytes());
+            buf.extend_from_slice(&s.len.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    if *pos + 4 > bytes.len() {
+        return Err(CoreError::Integrity(
+            "unexpected EOF in binary spans blob".into(),
+        ));
+    }
+    let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_table(bytes: &[u8], pos: &mut usize) -> Result<Vec<String>> {
+    let count = read_u32(bytes, pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_u32(bytes, pos)? as usize;
+        if *pos + len > bytes.len() {
+            return Err(CoreError::Integrity(
+                "unexpected EOF reading string in binary spans blob".into(),
+            ));
+        }
+        let s = std::str::from_utf8(&bytes[*pos..*pos + len])
+            .map_err(|err| CoreError::Integrity(format!("invalid UTF-8 in spans blob: {err}")))?;
+        *pos += len;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+/// Decode per-sequence span lineage from `PMXSPN1` binary format (with legacy JSON fallback).
+pub fn decode_spans_binary(bytes: &[u8]) -> Result<Vec<Vec<SequenceSpan>>> {
+    if bytes.len() < SPANS_MAGIC.len() || &bytes[..SPANS_MAGIC.len()] != SPANS_MAGIC {
+        return Ok(serde_json::from_slice(bytes)?);
+    }
+    let mut pos = SPANS_MAGIC.len();
+    let doc_ids = read_table(bytes, &mut pos)?;
+    let corpus_ids = read_table(bytes, &mut pos)?;
+    let num_seqs = read_u32(bytes, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(num_seqs);
+    for _ in 0..num_seqs {
+        let count = read_u32(bytes, &mut pos)? as usize;
+        let mut seq = Vec::with_capacity(count);
+        for _ in 0..count {
+            let doc_ordinal = read_u32(bytes, &mut pos)?;
+            let doc_idx = read_u32(bytes, &mut pos)? as usize;
+            let corpus_idx = read_u32(bytes, &mut pos)? as usize;
+            let doc_token_start = read_u32(bytes, &mut pos)?;
+            let seq_pos = read_u32(bytes, &mut pos)?;
+            let len = read_u32(bytes, &mut pos)?;
+            let doc_id = doc_ids
+                .get(doc_idx)
+                .ok_or_else(|| CoreError::Integrity("span doc_id index out of bounds".into()))?
+                .clone();
+            let corpus_id = corpus_ids
+                .get(corpus_idx)
+                .ok_or_else(|| CoreError::Integrity("span corpus_id index out of bounds".into()))?
+                .clone();
+            seq.push(SequenceSpan {
+                doc_ordinal,
+                doc_id,
+                corpus_id,
+                doc_token_start,
+                seq_pos,
+                len,
+            });
+        }
+        out.push(seq);
+    }
+    if pos != bytes.len() {
+        return Err(CoreError::Integrity(
+            "trailing bytes in binary spans blob".into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Packing profile statistics matching PremixDB's `DatasetProfile`.

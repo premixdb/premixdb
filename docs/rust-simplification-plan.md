@@ -1,6 +1,12 @@
 # Rust Core Simplification Plan
 
-Status: architecture and migration plan, prepared against checkout `2f89e7c`.
+Status: **Completed** (Phases 1–4 plus post-cutover binary mmap, radix spilling, zero-copy PyTorch buffer views, lazy provenance, progress callbacks, and documentation updates). Originally prepared against pre-Rust checkout `2f89e7c`.
+
+> [!NOTE]
+> All four phases and follow-up optimizations have landed:
+> * **Legacy removal:** Deleted `proto/`, `grpcio-tools` build hooks, and the legacy Python `api/`, `engine/`, `runtime/`, `storage/`, `schemas/`, `fields/`, `enrichment/`, `training/`, `v1/`, `internal/` layers (-88% Python LOC, 0 `.proto` files; only `ipython` remains as a default runtime dependency).
+> * **Native Rust core (`crates/premixdb-core` + `crates/premixdb-py`):** Flat binary mmap formats (`PMXMETA1`, `PMXCOL1`, `PMXQRY1`, `PMXSPN1`), unified `RoaringBitmap` query engine, memory-bounded external radix spilling for exact dedupe and decontamination, native Rust text stats + MinHash/LSH/Jaccard/Cosine/CSR greedy dedupe, direct `tokenizers` crate packing, zero-copy `MmapBufferView` Python buffer protocol for PyTorch, lazy per-token UTF-8 byte-range provenance (`PackedSequence.token_ranges()`), and Rust-to-Python progress callbacks.
+> * **Verified 100k-doc release performance** ([`docs/query-performance.md`](query-performance.md)): **1.729 s** capture (~105x vs 182 s Python), **10.7 ms** half-selection filter (~2,814x vs 30.1 s unindexed Python; 4–11x faster than legacy prepared indexes with zero preparation), **200.6 ms** exact dedupe, and **9.0 ms** zero-copy mmap read of 500k tokens into PyTorch tensors (~27–66x vs legacy codec).
 
 ## 1. Objective & API Contract
 

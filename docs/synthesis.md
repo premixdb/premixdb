@@ -1,6 +1,8 @@
 # Optional synthesis and strategy mixture optimization
 
-Implementation plan, prepared October 7, 2026 against checkout `2a4bd21`.
+> [!NOTE]
+> **Historical design proposal** prepared October 7, 2026 against pre-Rust checkout `2a4bd21`. PremixDB has since migrated to the embedded Rust core ([`docs/rust-simplification-plan.md`](rust-simplification-plan.md) / [`docs/architecture.md`](architecture.md)) and removed the legacy Python `runtime/`/`engine/`/`storage/` and protobuf layers referenced below. Any future synthesis implementation should target `crates/premixdb-core` and the thin Python UX layer (`src/premixdb/`) while retaining the product semantics and split-safety invariants described here.
+
 This document is a design and implementation handoff. The APIs and schemas below
 are proposed; synthesis is not implemented in this checkout. Recheck the owning
 code before editing because unrelated work may have landed since this plan.

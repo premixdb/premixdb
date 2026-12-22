@@ -20,9 +20,7 @@ with p.PremixDB(storage=".premixdb") as db:
 ```
 
 Use your model's tokenizer when packing. Padding labels are `-100`.
-The PyTorch adapter remains usable after closing the database.
-Closing a session releases its own read threads. Caller-supplied readers stay
-open; use `with p.RangeReader(...) as reader` or call `reader.close()` when done.
+The PyTorch adapter reads packed shards through zero-copy memory-mapped Rust views (`ShardReader` / `MmapBufferView`) and remains usable after closing the database session.
 
 ## Define mixtures
 
@@ -32,7 +30,7 @@ are approximate: a seeded hash assigns whole captured-content groups, keeping
 identical content together across source IDs and corpora. Small populations can
 have empty splits. Token and packed-sequence proportions can differ.
 
-Configure a different policy with the generated `Splits` protobuf message:
+Configure a different split policy with `p.Splits`:
 
 ```python
 dataset = query.mix(

@@ -1,7 +1,12 @@
 use std::collections::HashMap;
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
+use std::sync::Arc;
 
-use pyo3::exceptions::{PyFileNotFoundError, PyIOError, PyPermissionError, PyValueError};
+use pyo3::exceptions::{
+    PyBufferError, PyFileNotFoundError, PyIOError, PyPermissionError, PyValueError,
+};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -15,7 +20,9 @@ use premixdb_core::engine::MixRequest;
 use premixdb_core::ir::QueryPlan;
 use premixdb_core::snapshot::{SourceRecord, corpus_id_for_name, read_jsonl_records};
 use premixdb_core::stats::{c4_filter_batch, compute_text_stats_batch, gopher_filter_batch};
-use premixdb_core::{CoreError, CoreTokenizer, ENGINE_VERSION, Engine as CoreEngine, ShardReader};
+use premixdb_core::{
+    CoreError, CoreTokenizer, ENGINE_VERSION, Engine as CoreEngine, ProgressEvent, ShardReader,
+};
 
 fn to_py_err(error: CoreError) -> PyErr {
     match error {
@@ -28,6 +35,26 @@ fn to_py_err(error: CoreError) -> PyErr {
         CoreError::Database(err) => PyIOError::new_err(err.to_string()),
         CoreError::Serialization(err) => PyValueError::new_err(err.to_string()),
     }
+}
+
+type BoxedProgressCallback = Box<dyn Fn(&ProgressEvent) + Send + Sync>;
+
+fn make_progress_bridge(cb: Option<Py<PyAny>>) -> Option<BoxedProgressCallback> {
+    cb.map(|py_cb| -> BoxedProgressCallback {
+        Box::new(move |ev: &ProgressEvent| {
+            Python::with_gil(|py| {
+                let _ = py_cb.call1(
+                    py,
+                    (
+                        ev.stage.as_str(),
+                        ev.completed,
+                        ev.total,
+                        ev.message.as_str(),
+                    ),
+                );
+            });
+        })
+    })
 }
 
 /// Return the Rust core engine schema version.
@@ -61,10 +88,137 @@ fn corpus_id(name: &str) -> PyResult<String> {
     corpus_id_for_name(name).map_err(to_py_err)
 }
 
+#[derive(Clone, Copy)]
+enum ShardChannel {
+    Tokens,
+    Attention,
+    Loss,
+}
+
+/// Zero-copy read-only Python buffer view backed directly by an `Arc<ShardReader>` mmap.
+#[pyclass(name = "MmapBufferView")]
+struct PyMmapBufferView {
+    reader: Arc<ShardReader>,
+    channel: ShardChannel,
+    start_seq: usize,
+    stop_seq: usize,
+    buf_len: ffi::Py_ssize_t,
+    buf_itemsize: ffi::Py_ssize_t,
+}
+
+impl PyMmapBufferView {
+    fn new(
+        reader: Arc<ShardReader>,
+        channel: ShardChannel,
+        start_seq: usize,
+        stop_seq: usize,
+    ) -> PyResult<Self> {
+        let len = match channel {
+            ShardChannel::Tokens => reader
+                .window_token_bytes(start_seq, stop_seq)
+                .map_err(to_py_err)?
+                .len(),
+            ShardChannel::Attention => reader
+                .window_attention_bytes(start_seq, stop_seq)
+                .map_err(to_py_err)?
+                .len(),
+            ShardChannel::Loss => reader
+                .window_loss_bytes(start_seq, stop_seq)
+                .map_err(to_py_err)?
+                .len(),
+        };
+        Ok(Self {
+            reader,
+            channel,
+            start_seq,
+            stop_seq,
+            buf_len: len as ffi::Py_ssize_t,
+            buf_itemsize: 1,
+        })
+    }
+
+    fn as_slice(&self) -> PyResult<&[u8]> {
+        match self.channel {
+            ShardChannel::Tokens => self
+                .reader
+                .window_token_bytes(self.start_seq, self.stop_seq)
+                .map_err(to_py_err),
+            ShardChannel::Attention => self
+                .reader
+                .window_attention_bytes(self.start_seq, self.stop_seq)
+                .map_err(to_py_err),
+            ShardChannel::Loss => self
+                .reader
+                .window_loss_bytes(self.start_seq, self.stop_seq)
+                .map_err(to_py_err),
+        }
+    }
+}
+
+#[pymethods]
+impl PyMmapBufferView {
+    fn __len__(&self) -> usize {
+        self.buf_len as usize
+    }
+
+    unsafe fn __getbuffer__(
+        slf: PyRef<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(PyValueError::new_err("null Py_buffer pointer"));
+        }
+        if (flags & ffi::PyBUF_WRITABLE) == ffi::PyBUF_WRITABLE {
+            return Err(PyBufferError::new_err("MmapBufferView is read-only"));
+        }
+        let slice = slf.as_slice()?;
+        let ptr = if slice.is_empty() {
+            std::ptr::dangling::<u8>() as *mut c_void
+        } else {
+            slice.as_ptr() as *mut c_void
+        };
+        let shape_ptr = (&raw const slf.buf_len) as *mut ffi::Py_ssize_t;
+        let strides_ptr = (&raw const slf.buf_itemsize) as *mut ffi::Py_ssize_t;
+        let len = slf.buf_len;
+        // SAFETY: `view` is non-null; `slf.into_ptr()` transfers an owned Python reference
+        // keeping `PyMmapBufferView` and its `Arc<ShardReader>` mmap pinned and alive until
+        // Python releases the buffer; `readonly = 1` prevents writes to the mmap.
+        unsafe {
+            (*view).obj = slf.into_ptr();
+            (*view).buf = ptr;
+            (*view).len = len;
+            (*view).readonly = 1;
+            (*view).itemsize = 1;
+            (*view).format = if (flags & ffi::PyBUF_FORMAT) == ffi::PyBUF_FORMAT {
+                c"B".as_ptr() as *mut c_char
+            } else {
+                std::ptr::null_mut()
+            };
+            (*view).ndim = 1;
+            (*view).shape = if (flags & ffi::PyBUF_ND) == ffi::PyBUF_ND {
+                shape_ptr
+            } else {
+                std::ptr::null_mut()
+            };
+            (*view).strides = if (flags & ffi::PyBUF_STRIDES) == ffi::PyBUF_STRIDES {
+                strides_ptr
+            } else {
+                std::ptr::null_mut()
+            };
+            (*view).suboffsets = std::ptr::null_mut();
+            (*view).internal = std::ptr::null_mut();
+        }
+        Ok(())
+    }
+
+    unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}
+}
+
 /// Zero-copy mmap shard reader exposed to Python for PyTorch DataLoader reads.
 #[pyclass(name = "ShardReader")]
 struct PyShardReader {
-    inner: ShardReader,
+    inner: Arc<ShardReader>,
 }
 
 #[pymethods]
@@ -77,6 +231,50 @@ impl PyShardReader {
     #[getter]
     fn num_sequences(&self) -> usize {
         self.inner.num_sequences()
+    }
+
+    fn sequence_token_view(&self, ordinal: usize) -> PyResult<PyMmapBufferView> {
+        PyMmapBufferView::new(
+            Arc::clone(&self.inner),
+            ShardChannel::Tokens,
+            ordinal,
+            ordinal + 1,
+        )
+    }
+
+    fn sequence_attention_view(&self, ordinal: usize) -> PyResult<PyMmapBufferView> {
+        PyMmapBufferView::new(
+            Arc::clone(&self.inner),
+            ShardChannel::Attention,
+            ordinal,
+            ordinal + 1,
+        )
+    }
+
+    fn sequence_loss_view(&self, ordinal: usize) -> PyResult<PyMmapBufferView> {
+        PyMmapBufferView::new(
+            Arc::clone(&self.inner),
+            ShardChannel::Loss,
+            ordinal,
+            ordinal + 1,
+        )
+    }
+
+    fn window_token_view(&self, start: usize, stop: usize) -> PyResult<PyMmapBufferView> {
+        PyMmapBufferView::new(Arc::clone(&self.inner), ShardChannel::Tokens, start, stop)
+    }
+
+    fn window_attention_view(&self, start: usize, stop: usize) -> PyResult<PyMmapBufferView> {
+        PyMmapBufferView::new(
+            Arc::clone(&self.inner),
+            ShardChannel::Attention,
+            start,
+            stop,
+        )
+    }
+
+    fn window_loss_view(&self, start: usize, stop: usize) -> PyResult<PyMmapBufferView> {
+        PyMmapBufferView::new(Arc::clone(&self.inner), ShardChannel::Loss, start, stop)
     }
 
     fn sequence_token_bytes<'py>(
@@ -184,28 +382,34 @@ impl PyEngine {
         self.inner.engine_version()
     }
 
-    #[pyo3(signature = (corpus_name, sources, *, base_snapshot_id=None))]
+    #[pyo3(signature = (corpus_name, sources, *, base_snapshot_id=None, progress_callback=None))]
     fn capture_snapshot(
         &self,
         py: Python<'_>,
         corpus_name: String,
         sources: Vec<(String, String)>,
         base_snapshot_id: Option<String>,
+        progress_callback: Option<Py<PyAny>>,
     ) -> PyResult<String> {
+        let bridge = make_progress_bridge(progress_callback);
         py.allow_threads(|| {
             let records: Vec<SourceRecord> = sources
                 .into_iter()
                 .map(|(key, text)| SourceRecord { key, text })
                 .collect();
-            let rec =
-                self.inner
-                    .capture_snapshot(&corpus_name, records, base_snapshot_id.as_deref())?;
+            let cb = bridge.as_deref();
+            let rec = self.inner.capture_snapshot_with_progress(
+                &corpus_name,
+                records,
+                base_snapshot_id.as_deref(),
+                cb,
+            )?;
             serde_json::to_string(&rec).map_err(CoreError::from)
         })
         .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (corpus_name, path, *, text_column="text", key_column=None, limit=None, base_snapshot_id=None))]
+    #[pyo3(signature = (corpus_name, path, *, text_column="text", key_column=None, limit=None, base_snapshot_id=None, progress_callback=None))]
     #[allow(clippy::too_many_arguments)]
     fn capture_jsonl(
         &self,
@@ -216,14 +420,20 @@ impl PyEngine {
         key_column: Option<String>,
         limit: Option<usize>,
         base_snapshot_id: Option<String>,
+        progress_callback: Option<Py<PyAny>>,
     ) -> PyResult<String> {
         let text_col = text_column.to_string();
+        let bridge = make_progress_bridge(progress_callback);
         py.allow_threads(|| {
             let records =
                 read_jsonl_records(Path::new(&path), &text_col, key_column.as_deref(), limit)?;
-            let rec =
-                self.inner
-                    .capture_snapshot(&corpus_name, records, base_snapshot_id.as_deref())?;
+            let cb = bridge.as_deref();
+            let rec = self.inner.capture_snapshot_with_progress(
+                &corpus_name,
+                records,
+                base_snapshot_id.as_deref(),
+                cb,
+            )?;
             serde_json::to_string(&rec).map_err(CoreError::from)
         })
         .map_err(to_py_err)
@@ -279,10 +489,10 @@ impl PyEngine {
         py.allow_threads(|| {
             let view = self.inner.load_snapshot(&snapshot_id)?;
             let mut out = Vec::with_capacity(view.len());
-            for (i, doc) in view.docs.iter().enumerate() {
+            for i in 0..view.len() {
                 out.push((
-                    doc.id.clone(),
-                    doc.source_key.clone(),
+                    view.meta.id(i)?.to_string(),
+                    view.meta.source_key(i)?.to_string(),
                     view.text(i)?.to_string(),
                 ));
             }
@@ -311,8 +521,14 @@ impl PyEngine {
         snapshot_id: String,
         field_name: String,
     ) -> PyResult<bool> {
-        py.allow_threads(|| Ok(self.inner.load_column(&snapshot_id, &field_name)?.is_some()))
-            .map_err(to_py_err)
+        py.allow_threads(|| {
+            Ok(self
+                .inner
+                .store()
+                .get_column(&snapshot_id, &field_name)?
+                .is_some())
+        })
+        .map_err(to_py_err)
     }
 
     fn apply_demo_enrichment_fixture(
@@ -329,19 +545,45 @@ impl PyEngine {
         .map_err(to_py_err)
     }
 
-    fn execute_query_json(&self, py: Python<'_>, plan_json: String) -> PyResult<String> {
+    #[pyo3(signature = (plan_json, *, progress_callback=None))]
+    fn execute_query_json(
+        &self,
+        py: Python<'_>,
+        plan_json: String,
+        progress_callback: Option<Py<PyAny>>,
+    ) -> PyResult<String> {
+        let bridge = make_progress_bridge(progress_callback);
         py.allow_threads(|| {
             let plan: QueryPlan = serde_json::from_str(&plan_json)?;
-            let res = self.inner.execute_query(&plan)?;
-            serde_json::to_string(&res).map_err(CoreError::from)
+            let stored = self
+                .inner
+                .execute_query_with_progress(&plan, bridge.as_deref())?;
+            serde_json::to_string(&stored.summary()).map_err(CoreError::from)
         })
         .map_err(to_py_err)
     }
 
     fn load_query_json(&self, py: Python<'_>, query_id: String) -> PyResult<String> {
         py.allow_threads(|| {
-            let res = self.inner.load_query_result(&query_id)?;
-            serde_json::to_string(&res).map_err(CoreError::from)
+            let summary = self.inner.load_query_summary(&query_id)?;
+            serde_json::to_string(&summary).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn query_provenance_json(&self, py: Python<'_>, query_id: String) -> PyResult<String> {
+        py.allow_threads(|| {
+            let prov = self.inner.query_provenance(&query_id)?;
+            let mapped: HashMap<String, serde_json::Value> = prov
+                .into_iter()
+                .map(|(id, (source_key, corpus_id))| {
+                    (
+                        id,
+                        serde_json::json!({ "source_key": source_key, "corpus_id": corpus_id }),
+                    )
+                })
+                .collect();
+            serde_json::to_string(&mapped).map_err(CoreError::from)
         })
         .map_err(to_py_err)
     }
@@ -364,21 +606,27 @@ impl PyEngine {
         .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (request_json, *, tokenizer_json=None))]
+    #[pyo3(signature = (request_json, *, tokenizer_json=None, progress_callback=None))]
     fn plan_and_pack_mixture_json(
         &self,
         py: Python<'_>,
         request_json: String,
         tokenizer_json: Option<&[u8]>,
+        progress_callback: Option<Py<PyAny>>,
     ) -> PyResult<String> {
         let tok_bytes = tokenizer_json.map(|b| b.to_vec());
+        let bridge = make_progress_bridge(progress_callback);
         py.allow_threads(|| {
             let req: MixRequest = serde_json::from_str(&request_json)?;
             let tokenizer = match tok_bytes {
                 Some(ref data) => CoreTokenizer::from_hf_json_bytes(data)?,
                 None => CoreTokenizer::byte(),
             };
-            let res = self.inner.plan_and_pack_mixture(&req, &tokenizer)?;
+            let res = self.inner.plan_and_pack_mixture_with_progress(
+                &req,
+                &tokenizer,
+                bridge.as_deref(),
+            )?;
             serde_json::to_string(&res).map_err(CoreError::from)
         })
         .map_err(to_py_err)
@@ -400,11 +648,36 @@ impl PyEngine {
         .map_err(to_py_err)
     }
 
+    fn sequence_token_ranges_json(
+        &self,
+        py: Python<'_>,
+        dataset_id: String,
+        ordinal: usize,
+    ) -> PyResult<String> {
+        py.allow_threads(|| {
+            let ranges = self.inner.sequence_token_ranges(&dataset_id, ordinal)?;
+            serde_json::to_string(&ranges).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn decode_dataset_tokens(
+        &self,
+        py: Python<'_>,
+        dataset_id: String,
+        tokens: Vec<u32>,
+    ) -> PyResult<String> {
+        py.allow_threads(|| self.inner.decode_dataset_tokens(&dataset_id, &tokens))
+            .map_err(to_py_err)
+    }
+
     fn open_shard_reader(&self, py: Python<'_>, dataset_id: String) -> PyResult<PyShardReader> {
         let reader = py
             .allow_threads(|| self.inner.open_shard_reader(&dataset_id))
             .map_err(to_py_err)?;
-        Ok(PyShardReader { inner: reader })
+        Ok(PyShardReader {
+            inner: Arc::new(reader),
+        })
     }
 
     #[pyo3(signature = (tokens, *, tokenizer_json=None))]
@@ -583,6 +856,7 @@ fn _premixdb_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(greedy_dedupe, module)?)?;
     module.add_function(wrap_pyfunction!(gopher_filter_texts, module)?)?;
     module.add_function(wrap_pyfunction!(c4_filter_texts, module)?)?;
+    module.add_class::<PyMmapBufferView>()?;
     module.add_class::<PyShardReader>()?;
     module.add_class::<PyEngine>()?;
     Ok(())

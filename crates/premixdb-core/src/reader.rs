@@ -3,7 +3,7 @@
 use crate::error::{CoreError, Result};
 use crate::store::{BlobStore, MappedBlob};
 
-/// Six-round Feistel permutation with cycle walking; bit-identical to `premixdb.training.reader.permutation`.
+/// Six-round BLAKE3 Feistel permutation with cycle walking for deterministic shuffling.
 pub fn feistel_permutation(index: u64, count: u64, seed: u64) -> u64 {
     if count <= 1 {
         return index;

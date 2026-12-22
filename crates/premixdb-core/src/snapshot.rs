@@ -1,4 +1,4 @@
-//! Parallel snapshot ingestion, BLAKE3 document identity, and packed UTF-8 + offset blobs.
+//! Parallel snapshot ingestion, BLAKE3 document identity, and flat binary mmap blobs.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, Result};
 use crate::identity::{CanonicalHasher, Digest, blake3_digest, blake3_hex, to_hex};
 use crate::store::{MappedBlob, SnapshotRecord, Store};
+
+const META_MAGIC: &[u8; 8] = b"PMXMETA1";
 
 /// Raw input document for snapshot capture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,63 +66,316 @@ pub fn document_id(corpus_id: &str, source_key: &str, text: &str) -> String {
     to_hex(&h.finish())
 }
 
-/// Memory-mapped read-only view of a captured snapshot's documents.
-pub struct SnapshotView {
-    pub record: SnapshotRecord,
-    text_blob: MappedBlob,
-    offsets: Vec<u64>,
-    pub docs: Vec<DocumentMeta>,
+fn write_string_section<'a, I>(buf: &mut Vec<u8>, strings: I, count: usize)
+where
+    I: Iterator<Item = &'a str> + Clone,
+{
+    let total_bytes: u64 = strings.clone().map(|s| s.len() as u64).sum();
+    buf.extend_from_slice(&total_bytes.to_le_bytes());
+    buf.reserve((count + 1) * 8 + total_bytes as usize);
+    let mut cursor = 0u64;
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    for s in strings.clone() {
+        cursor += s.len() as u64;
+        buf.extend_from_slice(&cursor.to_le_bytes());
+    }
+    for s in strings {
+        buf.extend_from_slice(s.as_bytes());
+    }
 }
 
-impl SnapshotView {
+/// Encode per-document metadata into the flat binary `PMXMETA1` layout for zero-copy mmap access.
+pub fn encode_meta_binary(docs: &[DocumentMeta]) -> Vec<u8> {
+    let count = docs.len();
+    let count_u32 = u32::try_from(count).expect("snapshot document count exceeds u32::MAX");
+    let mut buf = Vec::with_capacity(12 + count * 16);
+    buf.extend_from_slice(META_MAGIC);
+    buf.extend_from_slice(&count_u32.to_le_bytes());
+    for doc in docs {
+        buf.extend_from_slice(&doc.byte_len.to_le_bytes());
+    }
+    for doc in docs {
+        buf.extend_from_slice(&doc.char_len.to_le_bytes());
+    }
+    write_string_section(&mut buf, docs.iter().map(|d| d.id.as_str()), count);
+    write_string_section(&mut buf, docs.iter().map(|d| d.corpus_id.as_str()), count);
+    write_string_section(&mut buf, docs.iter().map(|d| d.source_key.as_str()), count);
+    write_string_section(
+        &mut buf,
+        docs.iter().map(|d| d.content_hash.as_str()),
+        count,
+    );
+    buf
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StringSectionOffsets {
+    offsets_start: usize,
+    data_start: usize,
+    data_len: usize,
+}
+
+fn parse_string_section(
+    bytes: &[u8],
+    pos: &mut usize,
+    count: usize,
+) -> Result<StringSectionOffsets> {
+    if *pos + 8 > bytes.len() {
+        return Err(CoreError::Integrity(
+            "unexpected EOF in snapshot metadata string section header".to_string(),
+        ));
+    }
+    let data_len = u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap()) as usize;
+    *pos += 8;
+    let offsets_bytes = (count + 1)
+        .checked_mul(8)
+        .ok_or_else(|| CoreError::Integrity("snapshot metadata offset overflow".into()))?;
+    let offsets_start = *pos;
+    if offsets_start + offsets_bytes + data_len > bytes.len() {
+        return Err(CoreError::Integrity(
+            "truncated snapshot metadata string section".to_string(),
+        ));
+    }
+    let data_start = offsets_start + offsets_bytes;
+    *pos = data_start + data_len;
+    Ok(StringSectionOffsets {
+        offsets_start,
+        data_start,
+        data_len,
+    })
+}
+
+enum MetaBacking {
+    Mapped(MappedBlob),
+    Owned(Vec<u8>),
+}
+
+impl MetaBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(b) => b.as_bytes(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Zero-copy mmap view over snapshot document metadata (`byte_len`, `char_len`, IDs, keys).
+/// Opens only `meta_blob` — never touches the packed UTF-8 text blob.
+pub struct SnapshotMetaView {
+    pub record: SnapshotRecord,
+    backing: MetaBacking,
+    count: usize,
+    byte_lens_start: usize,
+    char_lens_start: usize,
+    ids: StringSectionOffsets,
+    corpus_ids: StringSectionOffsets,
+    source_keys: StringSectionOffsets,
+    content_hashes: StringSectionOffsets,
+}
+
+impl SnapshotMetaView {
     pub fn load(store: &Store, snapshot_id: &str) -> Result<Self> {
         let record = store
             .get_snapshot(snapshot_id)?
             .ok_or_else(|| CoreError::NotFound(format!("snapshot {snapshot_id} not found")))?;
-        let text_blob = store.blobs().get_mmap(&record.text_blob)?;
-        let offsets_bytes = store.blobs().get_bytes(&record.offsets_blob)?;
-        if offsets_bytes.len() % 8 != 0 {
+        let blob = store.blobs().get_mmap(&record.meta_blob)?;
+        Self::from_record_and_blob(record, blob)
+    }
+
+    fn from_record_and_blob(record: SnapshotRecord, blob: MappedBlob) -> Result<Self> {
+        let backing = if blob.as_bytes().len() >= META_MAGIC.len()
+            && &blob.as_bytes()[..META_MAGIC.len()] == META_MAGIC
+        {
+            MetaBacking::Mapped(blob)
+        } else {
+            // Backward compatibility for legacy JSON meta blobs.
+            let docs: Vec<DocumentMeta> = serde_json::from_slice(blob.as_bytes())?;
+            MetaBacking::Owned(encode_meta_binary(&docs))
+        };
+
+        let bytes = backing.as_bytes();
+        if bytes.len() < 12 {
+            return Err(CoreError::Integrity("truncated snapshot metadata".into()));
+        }
+        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if count as u64 != record.doc_count {
             return Err(CoreError::Integrity(
-                "snapshot offsets blob has invalid length".to_string(),
+                "snapshot metadata count does not match catalog doc_count".into(),
             ));
         }
-        let offsets: Vec<u64> = offsets_bytes
-            .chunks_exact(8)
-            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        let meta_bytes = store.blobs().get_bytes(&record.meta_blob)?;
-        let docs: Vec<DocumentMeta> = serde_json::from_slice(&meta_bytes)?;
-        if offsets.len() != docs.len() + 1 {
+        let mut pos = 12usize;
+        let u64_section_len = count
+            .checked_mul(8)
+            .ok_or_else(|| CoreError::Integrity("snapshot metadata size overflow".into()))?;
+        let byte_lens_start = pos;
+        pos += u64_section_len;
+        let char_lens_start = pos;
+        pos += u64_section_len;
+        if pos > bytes.len() {
+            return Err(CoreError::Integrity(
+                "truncated snapshot metadata lengths".into(),
+            ));
+        }
+        let ids = parse_string_section(bytes, &mut pos, count)?;
+        let corpus_ids = parse_string_section(bytes, &mut pos, count)?;
+        let source_keys = parse_string_section(bytes, &mut pos, count)?;
+        let content_hashes = parse_string_section(bytes, &mut pos, count)?;
+        if pos != bytes.len() {
+            return Err(CoreError::Integrity(
+                "trailing bytes in snapshot metadata blob".into(),
+            ));
+        }
+
+        Ok(Self {
+            record,
+            backing,
+            count,
+            byte_lens_start,
+            char_lens_start,
+            ids,
+            corpus_ids,
+            source_keys,
+            content_hashes,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Contiguous little-endian `u64` byte lengths directly in mmap.
+    #[inline]
+    pub fn byte_lens_le(&self) -> &[u8] {
+        let end = self.byte_lens_start + self.count * 8;
+        &self.backing.as_bytes()[self.byte_lens_start..end]
+    }
+
+    /// Contiguous little-endian `u64` character lengths directly in mmap.
+    #[inline]
+    pub fn char_lens_le(&self) -> &[u8] {
+        let end = self.char_lens_start + self.count * 8;
+        &self.backing.as_bytes()[self.char_lens_start..end]
+    }
+
+    #[inline]
+    pub fn byte_len(&self, index: usize) -> u64 {
+        let off = self.byte_lens_start + index * 8;
+        u64::from_le_bytes(self.backing.as_bytes()[off..off + 8].try_into().unwrap())
+    }
+
+    #[inline]
+    pub fn char_len(&self, index: usize) -> u64 {
+        let off = self.char_lens_start + index * 8;
+        u64::from_le_bytes(self.backing.as_bytes()[off..off + 8].try_into().unwrap())
+    }
+
+    #[inline]
+    fn get_str(&self, sec: StringSectionOffsets, index: usize) -> Result<&str> {
+        let bytes = self.backing.as_bytes();
+        let o0 = sec.offsets_start + index * 8;
+        let start = u64::from_le_bytes(bytes[o0..o0 + 8].try_into().unwrap()) as usize;
+        let end = u64::from_le_bytes(bytes[o0 + 8..o0 + 16].try_into().unwrap()) as usize;
+        if end > sec.data_len || start > end {
+            return Err(CoreError::Integrity(
+                "snapshot metadata string offsets out of bounds".into(),
+            ));
+        }
+        std::str::from_utf8(&bytes[sec.data_start + start..sec.data_start + end])
+            .map_err(|err| CoreError::Integrity(format!("invalid UTF-8 in snapshot meta: {err}")))
+    }
+
+    pub fn id(&self, index: usize) -> Result<&str> {
+        self.get_str(self.ids, index)
+    }
+
+    pub fn corpus_id(&self, index: usize) -> Result<&str> {
+        self.get_str(self.corpus_ids, index)
+    }
+
+    pub fn source_key(&self, index: usize) -> Result<&str> {
+        self.get_str(self.source_keys, index)
+    }
+
+    pub fn content_hash(&self, index: usize) -> Result<&str> {
+        self.get_str(self.content_hashes, index)
+    }
+
+    pub fn doc_meta(&self, index: usize) -> Result<DocumentMeta> {
+        Ok(DocumentMeta {
+            id: self.id(index)?.to_string(),
+            corpus_id: self.corpus_id(index)?.to_string(),
+            source_key: self.source_key(index)?.to_string(),
+            content_hash: self.content_hash(index)?.to_string(),
+            byte_len: self.byte_len(index),
+            char_len: self.char_len(index),
+        })
+    }
+
+    pub fn to_docs_vec(&self) -> Result<Vec<DocumentMeta>> {
+        let mut out = Vec::with_capacity(self.count);
+        for i in 0..self.count {
+            out.push(self.doc_meta(i)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Memory-mapped read-only view of a captured snapshot's documents and metadata.
+pub struct SnapshotView {
+    pub record: SnapshotRecord,
+    pub meta: SnapshotMetaView,
+    text_blob: MappedBlob,
+    offsets_blob: MappedBlob,
+}
+
+impl SnapshotView {
+    pub fn load(store: &Store, snapshot_id: &str) -> Result<Self> {
+        let meta = SnapshotMetaView::load(store, snapshot_id)?;
+        let record = meta.record.clone();
+        let text_blob = store.blobs().get_mmap(&record.text_blob)?;
+        let offsets_blob = store.blobs().get_mmap(&record.offsets_blob)?;
+        if offsets_blob.len() != (meta.len() + 1) * 8 {
             return Err(CoreError::Integrity(
                 "snapshot offsets count does not match document count".to_string(),
             ));
         }
         Ok(Self {
             record,
+            meta,
             text_blob,
-            offsets,
-            docs,
+            offsets_blob,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.docs.len()
+        self.meta.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.meta.is_empty()
+    }
+
+    pub fn doc_meta(&self, index: usize) -> Result<DocumentMeta> {
+        self.meta.doc_meta(index)
     }
 
     /// Return the zero-copy UTF-8 text slice for document `index`.
     pub fn text(&self, index: usize) -> Result<&str> {
-        if index >= self.docs.len() {
+        if index >= self.meta.len() {
             return Err(CoreError::InvalidArgument(format!(
                 "document index {index} out of bounds ({})",
-                self.docs.len()
+                self.meta.len()
             )));
         }
-        let start = self.offsets[index] as usize;
-        let end = self.offsets[index + 1] as usize;
+        let off_bytes = self.offsets_blob.as_bytes();
+        let o0 = index * 8;
+        let start = u64::from_le_bytes(off_bytes[o0..o0 + 8].try_into().unwrap()) as usize;
+        let end = u64::from_le_bytes(off_bytes[o0 + 8..o0 + 16].try_into().unwrap()) as usize;
         let bytes = self.text_blob.as_bytes();
         if end > bytes.len() || start > end {
             return Err(CoreError::Integrity(
@@ -148,24 +403,23 @@ impl SnapshotView {
                 "max_characters must not exceed 1000000".to_string(),
             ));
         }
-        if limit == 0 || offset >= self.docs.len() {
+        if limit == 0 || offset >= self.len() {
             return Ok(Vec::new());
         }
-        let end = (offset + limit).min(self.docs.len());
+        let end = (offset + limit).min(self.len());
         let mut out = Vec::with_capacity(end - offset);
         for idx in offset..end {
-            let meta = &self.docs[idx];
             let full = self.text(idx)?;
             let (snippet, truncated) = truncate_chars(full, max_characters);
             out.push(PreviewDocument {
                 ordinal: idx,
-                id: meta.id.clone(),
-                corpus_id: meta.corpus_id.clone(),
-                source_key: meta.source_key.clone(),
+                id: self.meta.id(idx)?.to_string(),
+                corpus_id: self.meta.corpus_id(idx)?.to_string(),
+                source_key: self.meta.source_key(idx)?.to_string(),
                 text: snippet,
                 truncated,
-                bytes: meta.byte_len,
-                characters: meta.char_len,
+                bytes: self.meta.byte_len(idx),
+                characters: self.meta.char_len(idx),
             });
         }
         Ok(out)
@@ -185,7 +439,7 @@ pub fn truncate_chars(text: &str, max_characters: usize) -> (String, bool) {
     (text.to_string(), false)
 }
 
-/// Capture an immutable snapshot into `store` with parallel BLAKE3 hashing and packed UTF-8 blobs.
+/// Capture an immutable snapshot into `store` with parallel BLAKE3 hashing and flat binary blobs.
 pub fn capture_snapshot(
     store: &Store,
     corpus_name: &str,
@@ -208,8 +462,11 @@ pub fn capture_snapshot(
                 "base snapshot must belong to the same corpus".to_string(),
             ));
         }
-        for (i, doc) in base_view.docs.iter().enumerate() {
-            merged.insert(doc.source_key.clone(), base_view.text(i)?.to_string());
+        for i in 0..base_view.len() {
+            merged.insert(
+                base_view.meta.source_key(i)?.to_string(),
+                base_view.text(i)?.to_string(),
+            );
         }
     }
 
@@ -285,8 +542,8 @@ pub fn capture_snapshot(
     let snapshot_id = to_hex(&snap_hasher.finish());
     let text_blob = store.blobs().put(&packed_text)?;
     let offsets_blob = store.blobs().put(&offsets_bytes)?;
-    let meta_json = serde_json::to_vec(&docs)?;
-    let meta_blob = store.blobs().put(&meta_json)?;
+    let meta_bin = encode_meta_binary(&docs);
+    let meta_blob = store.blobs().put(&meta_bin)?;
 
     let record = SnapshotRecord {
         snapshot_id: snapshot_id.clone(),
@@ -429,6 +686,13 @@ mod tests {
         assert_eq!(preview[0].source_key, "b");
         assert_eq!(preview[0].text, "é🌍");
         assert!(preview[0].truncated);
+
+        // Verify zero-copy metadata view without loading text blob.
+        let meta_view = SnapshotMetaView::load(&store, &s1.snapshot_id).unwrap();
+        assert_eq!(meta_view.len(), 2);
+        assert_eq!(meta_view.source_key(0).unwrap(), "a");
+        assert_eq!(meta_view.source_key(1).unwrap(), "b");
+        assert_eq!(meta_view.char_len(1), "é🌍 second".chars().count() as u64);
 
         // Base snapshot update overrides key "a" and keeps key "b".
         let s2 = capture_snapshot(
