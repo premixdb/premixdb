@@ -107,6 +107,15 @@ def test_lesson_entry_point_runs_in_a_fresh_process(tmp_path: Path) -> None:
     assert "Snapshot unchanged: True" in result.stdout
 
 
+class _OfflineWritingStyle:
+    definition = {"provider": "tutorial-writing-style-test", "version": 1}
+    cache_scope = "document"
+    fields = (field("quality.writing_style"),)
+
+    def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
+        return [{"id": doc.id, "quality.writing_style": 1.2} for doc in documents]
+
+
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
@@ -123,8 +132,17 @@ def test_lesson_entry_point_runs_in_a_fresh_process(tmp_path: Path) -> None:
 )
 @pytest.mark.integration
 def test_local_sample_lessons_run_without_preparation(
-    tmp_path: Path, name: str, expected: str
+    tmp_path: Path, name: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if name == "02_c4_filtering.py":
+        real_producer = enrichment.producer
+        monkeypatch.setattr(
+            enrichment,
+            "producer",
+            lambda policy: (
+                real_producer(policy) if policy.HasField("datatrove") else _OfflineWritingStyle()
+            ),
+        )
     output = run_lesson(name, tmp_path / "store")
     assert expected in output
     if name.startswith("01"):
@@ -133,10 +151,18 @@ def test_local_sample_lessons_run_without_preparation(
 
 @pytest.mark.integration
 def test_web_and_science_lessons_show_filter_dedupe_and_distribution(
-    tmp_path: Path, inputs: tuple[Path, Path]
+    tmp_path: Path, inputs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     web, papers = inputs
     storage = tmp_path / "store"
+    real_producer = enrichment.producer
+    monkeypatch.setattr(
+        enrichment,
+        "producer",
+        lambda policy: (
+            real_producer(policy) if policy.HasField("datatrove") else _OfflineWritingStyle()
+        ),
+    )
     output = run_lesson("02_c4_filtering.py", storage, INPUT=web)
     assert "Captured documents: 3" in output
     assert "Selected documents: 1" in output

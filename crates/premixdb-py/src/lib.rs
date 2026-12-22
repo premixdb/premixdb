@@ -1,15 +1,25 @@
+use std::path::Path;
+
 use pyo3::exceptions::{PyFileNotFoundError, PyIOError, PyPermissionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use premixdb_core::{CoreError, ENGINE_VERSION, Engine as CoreEngine};
+use premixdb_core::columns::ColumnData;
+use premixdb_core::engine::MixRequest;
+use premixdb_core::ir::QueryPlan;
+use premixdb_core::snapshot::{SourceRecord, corpus_id_for_name, read_jsonl_records};
+use premixdb_core::{CoreError, CoreTokenizer, ENGINE_VERSION, Engine as CoreEngine, ShardReader};
 
 fn to_py_err(error: CoreError) -> PyErr {
     match error {
-        CoreError::InvalidArgument(msg) | CoreError::Integrity(msg) => PyValueError::new_err(msg),
+        CoreError::InvalidArgument(msg) | CoreError::Integrity(msg) | CoreError::Tokenizer(msg) => {
+            PyValueError::new_err(msg)
+        }
         CoreError::NotFound(msg) => PyFileNotFoundError::new_err(msg),
         CoreError::ReadOnly(msg) => PyPermissionError::new_err(msg),
         CoreError::Io(err) => PyIOError::new_err(err.to_string()),
+        CoreError::Database(err) => PyIOError::new_err(err.to_string()),
+        CoreError::Serialization(err) => PyValueError::new_err(err.to_string()),
     }
 }
 
@@ -30,6 +40,109 @@ fn blake3_digest<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
 #[pyfunction]
 fn blake3_hex(py: Python<'_>, data: &[u8]) -> String {
     py.allow_threads(|| premixdb_core::blake3_hex(data))
+}
+
+/// Six-round BLAKE3 Feistel permutation with cycle-walking.
+#[pyfunction]
+fn feistel_permutation(index: u64, count: u64, seed: u64) -> u64 {
+    premixdb_core::feistel_permutation(index, count, seed)
+}
+
+/// Deterministic corpus ID hex string for a corpus name.
+#[pyfunction]
+fn corpus_id(name: &str) -> PyResult<String> {
+    corpus_id_for_name(name).map_err(to_py_err)
+}
+
+/// Zero-copy mmap shard reader exposed to Python for PyTorch DataLoader reads.
+#[pyclass(name = "ShardReader")]
+struct PyShardReader {
+    inner: ShardReader,
+}
+
+#[pymethods]
+impl PyShardReader {
+    #[getter]
+    fn sequence_length(&self) -> usize {
+        self.inner.sequence_length()
+    }
+
+    #[getter]
+    fn num_sequences(&self) -> usize {
+        self.inner.num_sequences()
+    }
+
+    fn sequence_token_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        ordinal: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .sequence_token_bytes(ordinal)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, bytes))
+    }
+
+    fn sequence_attention_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        ordinal: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .sequence_attention_bytes(ordinal)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, bytes))
+    }
+
+    fn sequence_loss_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        ordinal: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self.inner.sequence_loss_bytes(ordinal).map_err(to_py_err)?;
+        Ok(PyBytes::new(py, bytes))
+    }
+
+    fn window_token_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        start: usize,
+        stop: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .window_token_bytes(start, stop)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, bytes))
+    }
+
+    fn window_attention_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        start: usize,
+        stop: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .window_attention_bytes(start, stop)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, bytes))
+    }
+
+    fn window_loss_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        start: usize,
+        stop: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self
+            .inner
+            .window_loss_bytes(start, stop)
+            .map_err(to_py_err)?;
+        Ok(PyBytes::new(py, bytes))
+    }
 }
 
 /// Python-visible handle to the embedded Rust core engine.
@@ -64,6 +177,261 @@ impl PyEngine {
         self.inner.engine_version()
     }
 
+    #[pyo3(signature = (corpus_name, sources, *, base_snapshot_id=None))]
+    fn capture_snapshot(
+        &self,
+        py: Python<'_>,
+        corpus_name: String,
+        sources: Vec<(String, String)>,
+        base_snapshot_id: Option<String>,
+    ) -> PyResult<String> {
+        py.allow_threads(|| {
+            let records: Vec<SourceRecord> = sources
+                .into_iter()
+                .map(|(key, text)| SourceRecord { key, text })
+                .collect();
+            let rec =
+                self.inner
+                    .capture_snapshot(&corpus_name, records, base_snapshot_id.as_deref())?;
+            serde_json::to_string(&rec).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (corpus_name, path, *, text_column="text", key_column=None, limit=None, base_snapshot_id=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn capture_jsonl(
+        &self,
+        py: Python<'_>,
+        corpus_name: String,
+        path: String,
+        text_column: &str,
+        key_column: Option<String>,
+        limit: Option<usize>,
+        base_snapshot_id: Option<String>,
+    ) -> PyResult<String> {
+        let text_col = text_column.to_string();
+        py.allow_threads(|| {
+            let records =
+                read_jsonl_records(Path::new(&path), &text_col, key_column.as_deref(), limit)?;
+            let rec =
+                self.inner
+                    .capture_snapshot(&corpus_name, records, base_snapshot_id.as_deref())?;
+            serde_json::to_string(&rec).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn get_corpus(&self, py: Python<'_>, corpus_name: String) -> PyResult<Option<String>> {
+        py.allow_threads(|| match self.inner.get_corpus(&corpus_name)? {
+            Some(rec) => Ok(Some(serde_json::to_string(&rec)?)),
+            None => Ok(None),
+        })
+        .map_err(to_py_err)
+    }
+
+    fn list_corpora(&self, py: Python<'_>) -> PyResult<String> {
+        py.allow_threads(|| {
+            let list = self.inner.list_corpora()?;
+            serde_json::to_string(&list).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn get_snapshot(&self, py: Python<'_>, snapshot_id: String) -> PyResult<String> {
+        py.allow_threads(|| {
+            let rec = self.inner.get_snapshot_record(&snapshot_id)?;
+            serde_json::to_string(&rec).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (snapshot_id, *, offset=0, limit=3, max_characters=1024))]
+    fn snapshot_preview(
+        &self,
+        py: Python<'_>,
+        snapshot_id: String,
+        offset: usize,
+        limit: usize,
+        max_characters: usize,
+    ) -> PyResult<String> {
+        py.allow_threads(|| {
+            let rows = self
+                .inner
+                .snapshot_preview(&snapshot_id, offset, limit, max_characters)?;
+            serde_json::to_string(&rows).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn snapshot_documents(
+        &self,
+        py: Python<'_>,
+        snapshot_id: String,
+    ) -> PyResult<Vec<(String, String, String)>> {
+        py.allow_threads(|| {
+            let view = self.inner.load_snapshot(&snapshot_id)?;
+            let mut out = Vec::with_capacity(view.len());
+            for (i, doc) in view.docs.iter().enumerate() {
+                out.push((
+                    doc.id.clone(),
+                    doc.source_key.clone(),
+                    view.text(i)?.to_string(),
+                ));
+            }
+            Ok(out)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn save_column_json(
+        &self,
+        py: Python<'_>,
+        snapshot_id: String,
+        field_name: String,
+        column_json: String,
+    ) -> PyResult<()> {
+        py.allow_threads(|| {
+            let col: ColumnData = serde_json::from_str(&column_json)?;
+            self.inner.save_column(&snapshot_id, &field_name, &col)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn has_column(
+        &self,
+        py: Python<'_>,
+        snapshot_id: String,
+        field_name: String,
+    ) -> PyResult<bool> {
+        py.allow_threads(|| Ok(self.inner.load_column(&snapshot_id, &field_name)?.is_some()))
+            .map_err(to_py_err)
+    }
+
+    fn apply_demo_enrichment_fixture(
+        &self,
+        py: Python<'_>,
+        snapshot_id: String,
+        fixture_bytes: &[u8],
+    ) -> PyResult<Vec<String>> {
+        let owned = fixture_bytes.to_vec();
+        py.allow_threads(|| {
+            self.inner
+                .apply_demo_enrichment_fixture(&snapshot_id, &owned)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn execute_query_json(&self, py: Python<'_>, plan_json: String) -> PyResult<String> {
+        py.allow_threads(|| {
+            let plan: QueryPlan = serde_json::from_str(&plan_json)?;
+            let res = self.inner.execute_query(&plan)?;
+            serde_json::to_string(&res).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn load_query_json(&self, py: Python<'_>, query_id: String) -> PyResult<String> {
+        py.allow_threads(|| {
+            let res = self.inner.load_query_result(&query_id)?;
+            serde_json::to_string(&res).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (query_id, *, offset=0, limit=3, max_characters=1024))]
+    fn query_preview(
+        &self,
+        py: Python<'_>,
+        query_id: String,
+        offset: usize,
+        limit: usize,
+        max_characters: usize,
+    ) -> PyResult<String> {
+        py.allow_threads(|| {
+            let rows = self
+                .inner
+                .query_preview(&query_id, offset, limit, max_characters)?;
+            serde_json::to_string(&rows).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (request_json, *, tokenizer_json=None))]
+    fn plan_and_pack_mixture_json(
+        &self,
+        py: Python<'_>,
+        request_json: String,
+        tokenizer_json: Option<&[u8]>,
+    ) -> PyResult<String> {
+        let tok_bytes = tokenizer_json.map(|b| b.to_vec());
+        py.allow_threads(|| {
+            let req: MixRequest = serde_json::from_str(&request_json)?;
+            let tokenizer = match tok_bytes {
+                Some(ref data) => CoreTokenizer::from_hf_json_bytes(data)?,
+                None => CoreTokenizer::byte(),
+            };
+            let res = self.inner.plan_and_pack_mixture(&req, &tokenizer)?;
+            serde_json::to_string(&res).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn dataset_metadata_json(&self, py: Python<'_>, dataset_id: String) -> PyResult<String> {
+        py.allow_threads(|| {
+            let meta = self.inner.dataset_metadata(&dataset_id)?;
+            serde_json::to_string(&meta).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn dataset_spans_json(&self, py: Python<'_>, dataset_id: String) -> PyResult<String> {
+        py.allow_threads(|| {
+            let spans = self.inner.dataset_spans(&dataset_id)?;
+            serde_json::to_string(&spans).map_err(CoreError::from)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn open_shard_reader(&self, py: Python<'_>, dataset_id: String) -> PyResult<PyShardReader> {
+        let reader = py
+            .allow_threads(|| self.inner.open_shard_reader(&dataset_id))
+            .map_err(to_py_err)?;
+        Ok(PyShardReader { inner: reader })
+    }
+
+    #[pyo3(signature = (tokens, *, tokenizer_json=None))]
+    fn decode_tokens(
+        &self,
+        py: Python<'_>,
+        tokens: Vec<u32>,
+        tokenizer_json: Option<&[u8]>,
+    ) -> PyResult<String> {
+        let tok_bytes = tokenizer_json.map(|b| b.to_vec());
+        py.allow_threads(|| {
+            let tokenizer = match tok_bytes {
+                Some(ref data) => CoreTokenizer::from_hf_json_bytes(data)?,
+                None => CoreTokenizer::byte(),
+            };
+            tokenizer.decode(&tokens)
+        })
+        .map_err(to_py_err)
+    }
+
+    fn token_to_id(
+        &self,
+        py: Python<'_>,
+        token: String,
+        tokenizer_json: &[u8],
+    ) -> PyResult<Option<u32>> {
+        let owned = tokenizer_json.to_vec();
+        py.allow_threads(|| {
+            let tokenizer = CoreTokenizer::from_hf_json_bytes(&owned)?;
+            Ok(tokenizer.token_to_id(&token))
+        })
+        .map_err(to_py_err)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Engine(storage={:?}, read_only={})",
@@ -79,6 +447,9 @@ fn _premixdb_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(engine_version, module)?)?;
     module.add_function(wrap_pyfunction!(blake3_digest, module)?)?;
     module.add_function(wrap_pyfunction!(blake3_hex, module)?)?;
+    module.add_function(wrap_pyfunction!(feistel_permutation, module)?)?;
+    module.add_function(wrap_pyfunction!(corpus_id, module)?)?;
+    module.add_class::<PyShardReader>()?;
     module.add_class::<PyEngine>()?;
     Ok(())
 }
