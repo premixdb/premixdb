@@ -4,68 +4,30 @@
 sources → snapshot → query → mixture recipe → candidate datasets → packed sequences
 ```
 
-Recipes pin their inputs, policies, seeds, model assets, and execution environment.
-Completed results are reusable and remain readable after runtime changes.
+PremixDB runs as an embedded Rust core (`premixdb-core`, exposed via PyO3 + `maturin`) behind a thin Python UX layer (`src/premixdb/`). Recipes pin their inputs, policies, seeds, tokenizer digests, and explicit `ENGINE_VERSION`. Completed results are content-addressed with BLAKE3 and remain readable across restarts and read-only sessions.
 
-SQLite stores recipes and metadata. Immutable files store text, fields, selections,
-lineage, and tokens. Training reads token ranges directly. Selection and snapshot
-inventories must fit in worker memory.
+## Storage & Execution
 
-Queries and datasets share one materialization pool. Reads prefer completed results;
-an active retry overrides an earlier failure. Recipes and failures are durable, so
-cache eviction does not discard their state.
+* **Catalog:** One typed `rusqlite` database (`catalog.sqlite3`) stores normalized tables for `corpora`, `snapshots`, `columns`, `queries`, `mixtures`, and `datasets`.
+* **Content-addressed mmap blobs (`blobs/`):**
+  * **Snapshots:** packed UTF-8 text, contiguous little-endian `u64` byte offsets, and flat binary `PMXMETA1` document metadata (`byte_len`, `char_len`, IDs, corpus IDs, source keys, content hashes).
+  * **Columns:** flat binary `PMXCOL1` typed columnar files (validity bitsets + contiguous LE `i64`/`u64`/`f64` arrays, dictionary-encoded `u32` text codes, or contiguous `f64` matrices) scanned directly via `memmap2`.
+  * **Queries:** compact binary `PMXQRY1` blobs storing a serialized `RoaringBitmap` selection mask, `QueryProfile`, lineage/contamination metadata, and sparse `modified_texts` only when span-level excision mutates document text.
+  * **Datasets:** little-endian `u32` token shards, `u8` attention/loss masks, and compact binary `PMXSPN1` document-span lineage (`SequenceSpan`). Per-token UTF-8 byte ranges are reconstructed lazily on demand via `PackedSequence.token_ranges()`.
+* **Parallelism & Memory Bounds:** `premixdb-py` releases the GIL (`py.allow_threads`) and runs parallel ingestion, stats, deduplication, decontamination, and tokenization via `rayon`. Exact document deduplication and decontamination spill automatically via external radix partitioning when exceeding their memory budget.
+* **Training Reads:** `TorchDataset` and `StreamingDataset` read packed shards through zero-copy Python buffer-protocol views (`MmapBufferView`) over `ShardReader`'s memory-mapped files, using a deterministic 6-round BLAKE3 Feistel permutation for distributed streaming.
 
-Mixtures register immutable recipes before resolving candidates. Recipe identity
-pins the current execution fingerprint. Resolving a pass-through recipe does not
-run the query; sampled mixtures resolve domain inventory and concrete weights.
-Mixture profiles describe that inventory and composition, not packed datasets.
-
-Preview execution consumes bounded query and packing streams without publishing
-completed results or exact profiles. Global selection dependencies are resolved
-when required to preserve final output semantics. Snapshot and completed-output
-previews read only the requested stored document/sequence windows.
-
-Local and partitioned execution share token serialization and disk-backed exact
-evidence grouping. Evidence groups stay readable while their stream is open;
-exhausting or closing the stream releases its temporary database.
+## Package Layout
 
 | Code | Responsibility |
 | --- | --- |
-| [`api/`](../src/premixdb/api) | Sessions, resource handles, collections, and display |
-| [`contracts.py`](../src/premixdb/contracts.py) | Shared records, checkpoints, scalar types, and JSON validation |
-| [`fields/`](../src/premixdb/fields) | Typed field catalog, expressions, selectors, and stable field IDs |
-| [`schemas/`](../src/premixdb/schemas) | Request builders, protobuf adapters, and wire validation |
-| [`runtime/`](../src/premixdb/runtime) | Planning, scheduling, enrichment, and partition execution |
-| [`storage/`](../src/premixdb/storage) | Metadata, immutable publication, catalogs, profiles, and restoration |
-| [`training/`](../src/premixdb/training) | Verified sequence reads, checkpoints, and PyTorch adapters |
-| [`cli/`](../src/premixdb/cli) | Command-line entry point and interactive shell |
-| [`engine/`](../src/premixdb/engine) | Capture, curation, tokenization, packing |
-| [`enrichment/`](../src/premixdb/enrichment) | Model and provider integrations |
-| [`proto/`](../proto/README.md) | Stored schemas |
+| [`crates/premixdb-core/`](../crates/premixdb-core/src/lib.rs) | Pure Rust storage, snapshot ingest, flat binary mmap columns, stats, dedupe, decontamination, RegMix/splits, `tokenizers` packing, and mmap shard reader |
+| [`crates/premixdb-py/`](../crates/premixdb-py/src/lib.rs) | Thin PyO3 + `maturin` bindings releasing the GIL, exposing `Engine`, `ShardReader`, `MmapBufferView`, and progress callback bridges |
+| [`src/premixdb/__init__.py`](../src/premixdb/__init__.py) | Public top-level exports |
+| [`src/premixdb/db.py`](../src/premixdb/db.py) | `PremixDB`, `CorpusCollection`, `Snapshot`, `Query`, `DataMixture`, `Dataset`, `DatasetSplit`, `PackedSequence`, `TokenRange` |
+| [`src/premixdb/expr.py`](../src/premixdb/expr.py) | Declarative expressions (`where`, `dedupe`, `Decontaminate`, `RegMix`, `Splits`, `Bounds`, field namespaces, sources, tokenizers) |
+| [`src/premixdb/enrichment.py`](../src/premixdb/enrichment.py) | Packaged demo fixture and optional Python ML batch providers (`QuRating`, `WebOrganizer`, `Harrier`, fastText LID) |
+| [`src/premixdb/torch.py`](../src/premixdb/torch.py) | Thin zero-copy `TorchDataset` and `StreamingDataset` wrappers over `ShardReader` buffer views |
+| [`src/premixdb/cli.py`](../src/premixdb/cli.py) | Command-line entry point and interactive `premixdb shell` |
 
-Application imports remain available from `premixdb`, with typed field namespaces
-also available from `premixdb.fields`. Generated `v1/` and `internal/` schema
-packages retain their existing paths. Other modules are implementation details;
-the package name and its responsibility identify their home without a leading
-underscore on every filename.
-
-The API delegates execution to the runtime, which composes engine algorithms and
-storage services. Engine, schema, field, storage, training, and provider modules
-do not import API or runtime modules. Shared request and field vocabulary lives
-below the API so planning and restoration use the same validation. Resource
-classes live in individual API modules; `api/base.py` owns their shared identity
-and waiting behavior.
-
-`runtime/coordinator.py` owns session lifecycle, scheduling, and service entry
-points. Dataset and mixture operations live in `runtime/datasets.py` and
-`runtime/mixtures.py`; explicit delegates preserve the coordinator's request
-tracking and method dispatch. Read-only catalogs and training readers can load
-without importing the runtime. Stored recipes, protobuf names, and data codecs
-retain their existing formats; moving Python implementation modules changes the
-execution source fingerprint used for newly created recipes.
-
-`tests/test_architecture.py` enforces these import boundaries. Place new code in
-the package that owns its behavior instead of adding a general utilities package.
-
-`tests/_reference.py` is the in-memory harness used by engine tests and
-independent comparisons with the SDK. It is not shipped in the package.
+[`tests/test_architecture.py`](../tests/test_architecture.py) enforces these module boundaries, verifies zero legacy Python/protobuf imports, and asserts that importing `premixdb` never eagerly imports optional ML dependencies (`torch`, `transformers`, `datasets`, `sentence_transformers`, `IPython`).

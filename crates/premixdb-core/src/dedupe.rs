@@ -2,6 +2,10 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
@@ -13,6 +17,35 @@ use crate::decontaminate::word_ngram_ranges;
 use crate::error::{CoreError, Result};
 use crate::identity::blake3_digest;
 use crate::snapshot::DocumentMeta;
+
+/// Default in-memory hash table budget before spilling to external radix partitions (256 MiB).
+pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> Result<Self> {
+        let seq = SPILL_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "premixdb-{prefix}-{}-{seq}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 /// Sort specification for choosing which duplicate document to retain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,32 +107,36 @@ pub struct MinHashEvidence {
 }
 
 /// Sort active document ordinals according to `orders`, breaking final ties by document ID ascending.
-pub fn order_ordinals(
+pub fn order_ordinals<S: AsRef<str> + Sync>(
     active: &RoaringBitmap,
     docs: &[DocumentMeta],
-    texts: &[String],
+    texts: &[S],
     orders: &[OrderKey],
     columns: &HashMap<String, ColumnData>,
 ) -> Vec<u32> {
     let mut ordinals: Vec<u32> = active.iter().collect();
-    ordinals.sort_by(|&a, &b| compare_docs(a as usize, b as usize, docs, texts, orders, columns));
+    ordinals.par_sort_unstable_by(|&a, &b| {
+        compare_docs(a as usize, b as usize, docs, texts, orders, columns)
+    });
     ordinals
 }
 
-fn compare_docs(
+fn compare_docs<S: AsRef<str>>(
     a: usize,
     b: usize,
     docs: &[DocumentMeta],
-    texts: &[String],
+    texts: &[S],
     orders: &[OrderKey],
     columns: &HashMap<String, ColumnData>,
 ) -> Ordering {
     for key in orders {
         let ord = match key.field.as_str() {
-            "text.bytes" | "bytes" => texts[a].len().cmp(&texts[b].len()),
-            "text.characters" | "characters" => {
-                texts[a].chars().count().cmp(&texts[b].chars().count())
-            }
+            "text.bytes" | "bytes" => texts[a].as_ref().len().cmp(&texts[b].as_ref().len()),
+            "text.characters" | "characters" => texts[a]
+                .as_ref()
+                .chars()
+                .count()
+                .cmp(&texts[b].as_ref().chars().count()),
             "object.uri" | "source_key" => docs[a].source_key.cmp(&docs[b].source_key),
             other => match columns.get(other) {
                 Some(ColumnData::Int64(vals)) => cmp_opt_ord(vals[a], vals[b]),
@@ -134,28 +171,120 @@ fn cmp_opt_f64(a: Option<f64>, b: Option<f64>) -> Ordering {
     }
 }
 
-/// Exact whole-document deduplication using BLAKE3 hashing + verified UTF-8 text equality.
-pub fn exact_document_dedupe(
+/// Exact whole-document deduplication using parallel BLAKE3 hashing + verified UTF-8 text equality,
+/// spilling via external radix partitioning when exceeding `DEFAULT_MEMORY_BUDGET_BYTES`.
+pub fn exact_document_dedupe<S: AsRef<str> + Sync>(
     active: &RoaringBitmap,
     docs: &[DocumentMeta],
-    texts: &[String],
+    texts: &[S],
     orders: &[OrderKey],
     columns: &HashMap<String, ColumnData>,
 ) -> Result<DedupeResult> {
+    exact_document_dedupe_with_budget(
+        active,
+        docs,
+        texts,
+        orders,
+        columns,
+        DEFAULT_MEMORY_BUDGET_BYTES,
+    )
+}
+
+/// Exact whole-document deduplication with an explicit memory budget for external radix spilling.
+pub fn exact_document_dedupe_with_budget<S: AsRef<str> + Sync>(
+    active: &RoaringBitmap,
+    docs: &[DocumentMeta],
+    texts: &[S],
+    orders: &[OrderKey],
+    columns: &HashMap<String, ColumnData>,
+    memory_budget_bytes: usize,
+) -> Result<DedupeResult> {
     let ordered = order_ordinals(active, docs, texts, orders, columns);
+    let estimated_bytes = ordered.len().saturating_mul(64);
+
+    if estimated_bytes <= memory_budget_bytes || ordered.len() <= 1 {
+        let digests: Vec<[u8; 32]> = ordered
+            .par_iter()
+            .map(|&ord| blake3_digest(texts[ord as usize].as_ref().as_bytes()))
+            .collect();
+
+        let mut kept = RoaringBitmap::new();
+        let mut dropped_to_kept = HashMap::new();
+        let mut seen: AHashMap<[u8; 32], Vec<usize>> = AHashMap::with_capacity(ordered.len());
+
+        for (&ord, digest) in ordered.iter().zip(digests) {
+            let idx = ord as usize;
+            let text = texts[idx].as_ref();
+            let bucket = seen.entry(digest).or_default();
+            if let Some(&winner_idx) = bucket.iter().find(|&&w| texts[w].as_ref() == text) {
+                dropped_to_kept.insert(docs[idx].id.clone(), docs[winner_idx].id.clone());
+            } else {
+                bucket.push(idx);
+                kept.insert(ord);
+            }
+        }
+
+        return Ok(DedupeResult {
+            kept,
+            dropped_to_kept,
+        });
+    }
+
+    // External radix partitioning: spill `(blake3_digest, ord)` records into P bucket files
+    // in deterministic winner order, then deduplicate each bucket independently in bounded RAM.
+    let budget = memory_budget_bytes.max(64);
+    let num_parts = estimated_bytes.div_ceil(budget).clamp(2, 64);
+    let spill_dir = TempDirGuard::create("dedupe-spill")?;
+    let part_paths: Vec<PathBuf> = (0..num_parts)
+        .map(|p| spill_dir.0.join(format!("part_{p:02}.bin")))
+        .collect();
+
+    {
+        let mut writers: Vec<BufWriter<File>> = part_paths
+            .iter()
+            .map(|p| Ok(BufWriter::new(File::create(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+
+        for chunk in ordered.chunks(4096) {
+            let digests: Vec<[u8; 32]> = chunk
+                .par_iter()
+                .map(|&ord| blake3_digest(texts[ord as usize].as_ref().as_bytes()))
+                .collect();
+            for (&ord, digest) in chunk.iter().zip(digests) {
+                let bucket = (digest[0] as usize) % num_parts;
+                writers[bucket].write_all(&digest)?;
+                writers[bucket].write_all(&ord.to_le_bytes())?;
+            }
+        }
+        for w in &mut writers {
+            w.flush()?;
+        }
+    }
+
     let mut kept = RoaringBitmap::new();
     let mut dropped_to_kept = HashMap::new();
-    let mut seen: AHashMap<[u8; 32], Vec<usize>> = AHashMap::with_capacity(ordered.len());
+    let mut record = [0u8; 36];
 
-    for ord in ordered {
-        let idx = ord as usize;
-        let digest = blake3_digest(texts[idx].as_bytes());
-        let bucket = seen.entry(digest).or_default();
-        if let Some(&winner_idx) = bucket.iter().find(|&&w| texts[w] == texts[idx]) {
-            dropped_to_kept.insert(docs[idx].id.clone(), docs[winner_idx].id.clone());
-        } else {
-            bucket.push(idx);
-            kept.insert(ord);
+    for path in &part_paths {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut seen: AHashMap<[u8; 32], Vec<usize>> = AHashMap::new();
+        loop {
+            match reader.read_exact(&mut record) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(CoreError::Io(err)),
+            }
+            let digest: [u8; 32] = record[..32].try_into().unwrap();
+            let ord = u32::from_le_bytes(record[32..36].try_into().unwrap());
+            let idx = ord as usize;
+            let text = texts[idx].as_ref();
+            let bucket = seen.entry(digest).or_default();
+            if let Some(&winner_idx) = bucket.iter().find(|&&w| texts[w].as_ref() == text) {
+                dropped_to_kept.insert(docs[idx].id.clone(), docs[winner_idx].id.clone());
+            } else {
+                bucket.push(idx);
+                kept.insert(ord);
+            }
         }
     }
 
@@ -769,6 +898,49 @@ mod tests {
             res.dropped_to_kept.get("id_z").map(String::as_str),
             Some("id_a")
         );
+    }
+
+    #[test]
+    fn exact_dedupe_external_radix_spill_matches_in_memory() {
+        let mut docs = Vec::new();
+        let mut texts = Vec::new();
+        for i in 0..80usize {
+            let group = i % 25;
+            let (d, t) = doc(
+                &format!("doc_{i:03}"),
+                &format!("uri_{:03}", 100 - i),
+                &format!("payload for group {group}"),
+            );
+            docs.push(d);
+            texts.push(t);
+        }
+        let active: RoaringBitmap = (0..docs.len() as u32).collect();
+        let orders = vec![OrderKey {
+            field: "object.uri".into(),
+            descending: false,
+        }];
+        let in_mem = exact_document_dedupe_with_budget(
+            &active,
+            &docs,
+            &texts,
+            &orders,
+            &HashMap::new(),
+            usize::MAX,
+        )
+        .unwrap();
+        // Force external radix spilling with a tiny 256-byte budget.
+        let spilled = exact_document_dedupe_with_budget(
+            &active,
+            &docs,
+            &texts,
+            &orders,
+            &HashMap::new(),
+            256,
+        )
+        .unwrap();
+        assert_eq!(in_mem.kept, spilled.kept);
+        assert_eq!(in_mem.dropped_to_kept, spilled.dropped_to_kept);
+        assert_eq!(spilled.kept.len(), 25);
     }
 
     #[test]

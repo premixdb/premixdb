@@ -254,3 +254,62 @@ def test_read_only_and_closed_enforcement(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="closed"):
         ro.Corpus.list()
+
+
+def test_zero_copy_mmap_views_lazy_provenance_and_progress_callbacks(tmp_path: Path) -> None:
+    store = tmp_path / "polish-store"
+    events: list[tuple[str, int, int | None, str]] = []
+
+    def on_progress(stage: str, completed: int, total: int | None, message: str) -> None:
+        events.append((stage, completed, total, message))
+
+    source_text = "Café résumé — Rust zero-copy provenance check!"
+    with p.PremixDB(storage=store, progress=on_progress) as db:
+        snap = db.Corpus("unicode", [p.Source("u1", source_text)])
+        q = snap.query(steps=[p.where(p.text.characters >= 10)])
+        assert q._provenance()
+
+        mix = q.mix(
+            tokenizer=p.GPT2Tokenizer(),
+            sequence_length=32,
+            splits=p.Splits(train=1.0, validation=0.0, test=0.0),
+        )
+        ds = mix[0]
+
+        # Verify zero-copy MmapBufferView buffer protocol directly.
+        reader = db._engine.open_shard_reader(ds.id)
+        view = reader.window_token_view(0, 1)
+        mv = memoryview(view)
+        assert mv.readonly
+        assert bytes(mv) == reader.sequence_token_bytes(0)
+        assert len(view) == 32 * 4
+
+        # Verify non-contiguous and contiguous TorchDataset __getitems__ match.
+        torch_ds = ds.train.torch()
+        assert torch.equal(torch_ds[0]["input_ids"], torch_ds.__getitems__([0])[0]["input_ids"])
+
+        # Preview uses the dataset's persisted GPT-2 tokenizer (readable UTF-8 text).
+        preview = ds.train.preview(limit=1)
+        assert "Rust zero-copy" in str(preview[0]["text"])
+
+    # Progress callback fired across capture, query, tokenize, and pack stages.
+    stages = {stage for stage, _, _, _ in events}
+    assert {"capture", "query", "tokenize", "pack"} <= stages
+
+    # Verify lazy per-token UTF-8 byte ranges reconstruct original UTF-8 text in read-only mode.
+    raw_bytes = source_text.encode("utf-8")
+    with p.PremixDB(storage=store, read_only=True) as ro:
+        seq = ro._dataset(ds.id).train[0]
+        ranges = seq.token_ranges()
+        assert len(ranges) == 32
+        content_ranges = [r for r in ranges if r.document_id is not None]
+        assert content_ranges
+        reconstructed = b"".join(
+            raw_bytes[r.start_byte : r.end_byte]
+            for r in content_ranges
+            if r.start_byte is not None and r.end_byte is not None
+        )
+        assert reconstructed == raw_bytes
+        # Padding positions have no document provenance.
+        assert ranges[-1].document_id is None
+        assert ranges[-1].start_byte is None

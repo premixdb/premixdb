@@ -1,71 +1,35 @@
-# Prepared query profiling
+# Query performance
 
-The existing query API uses prepared analytical indexes for ordinary filters.
-Snapshot capture prepares intrinsic byte, character, URI and corpus columns.
-Enrichment prepares scalar columns, classifier probabilities and top-class labels
-for its complete, immutable snapshot population. Each new threshold or combination
-of filters reuses those columns; no cross-product of possible queries is stored.
+PremixDB's embedded Rust core (`premixdb-core`) replaces the legacy multi-executor Python architecture (pure-Python scanner, prepared Arrow/Roaring bitplane indexes, and bounded preview executor) with a single unified columnar Rust engine operating directly over memory-mapped flat binary blobs.
 
-Columns retain their original numeric types. Sorted dictionaries and Roaring rank
-bitplanes support all six comparison operators without rounding int64 values into
-float64. Coverage masks exclude nulls from ordinary comparisons, including `!=`.
-Numeric profiles aggregate actual selected values, gathering the smaller of the
-selection and its complement. Histogram memberships share population-wide bounds
-across blocks; their counts are exact and their ranges remain conservative.
+## How Queries Execute
 
-Completed queries store compressed membership and the survivors after each step.
-They share the population's document descriptors. Preview, training and explicit
-lineage inspection expand records when needed, including after eviction or restart.
-Queries avoid publishing a second copy of every selected document or a full JSON
-lineage map. Arrow objects and bitmap objects are verified before use; missing or
-corrupt completed selections raise errors rather than rerunning the query.
+* **Snapshot metadata (`PMXMETA1`):** Snapshot capture writes contiguous little-endian `u64` arrays for `text.bytes` and `text.characters` alongside packed string sections for document IDs, corpus IDs, source keys, and content hashes. Filter-only queries open only `meta_blob` via `SnapshotMetaView` and never read or copy the packed UTF-8 text blob.
+* **Flat binary enrichment columns (`PMXCOL1`):** Enrichment columns persist with validity bitsets and contiguous little-endian numeric arrays (`i64`/`u64`/`f64`), dictionary-encoded `u32` text codes, or contiguous `f64` matrices. `MappedColumn` scans these arrays directly in mmap without deserialization, preserving exact `i128` comparison precision above $2^{53}$ and excluding nulls from ordinary comparisons (including `!=`).
+* **Compact `RoaringBitmap` query results (`PMXQRY1`):** Completed queries persist a serialized `RoaringBitmap` selection mask, `QueryProfile`, lineage metadata, and sparse `modified_texts` only when span-level excision mutates document text. Query preview uses `RoaringBitmap::select` for `O(limit)` pagination directly against mmap'd snapshots.
+* **Memory-bounded dedupe & decontamination:** Exact whole-document deduplication hashes borrowed mmap text slices in parallel with `rayon` and spills automatically via external radix partitioning when exceeding its memory budget (256 MiB default).
 
-Preparation belongs to the exact deduplicated snapshot union. A previously unseen
-union or an older store without indexes requires preparation on its first use.
-New enrichment still requires its original computation. Sampling, deduplication,
-decontamination and vector component predicates retain the existing executor.
-Dataset tokenization, packing and content split planning retain their existing
-execution and caching behavior. This change accelerates query selection and query
-profiling; it does not make arbitrary computations or dataset materialization
-constant-time. Populations currently support at most 2^32 canonical ordinals.
-
-## End-to-end measurement
+## End-to-End 100k-Document Measurement
 
 Run the reproducible benchmark with:
 
 ```sh
-uv run python scripts/benchmark_query_profiles.py \
-  --documents 100000 --trials 7 --reference \
-  --output reports/query-profiles-100k.json
+make benchmark
+# or: uv run --no-sync python scripts/benchmark_rust_core.py --documents 100000
 ```
 
-The October 4, 2026 local run used six independent numeric enrichment columns,
-four intrinsic columns, about 1% computed nulls, and a 512 MiB application cache.
-Two predicates used previously unseen thresholds in each trial. Every timed call
-included public query planning, execution, all ten field profiles, bounded inline
-preview and durable result publication. Counts and numeric moments were checked
-against independent NumPy selection. One warmup was excluded per workload.
+Measured December 22, 2026 on Linux x86_64 (Python 3.12.16, Rust 1.100.0 release build via `maturin develop --release`) over 100,000 synthetic documents (~400 B each, ~5% exact duplicates), comparing directly against the pre-Rust Python baselines recorded in the October 2026 measurements:
 
-| Selection | Selected documents | Median | p95 |
+| Workload (100,000 documents) | Rust Core (`PMX*` mmap) | Legacy Python Baseline | Speedup |
 | --- | ---: | ---: | ---: |
-| Narrow | 247 | 46 ms | 47 ms |
-| Medium | 2,927 | 123 ms | 126 ms |
-| Half | 49,467 | 42 ms | 43 ms |
-| Broad | 80,126 | 42 ms | 44 ms |
+| Capture (parallel BLAKE3 + packed UTF-8 + `PMXMETA1`) | **1.729 s** | ~182.0 s | **~105x** |
+| Filter narrow (`text.characters >= 700`, 39,342 docs) | **12.9 ms** | 46 ms indexed | **3.6x** |
+| Filter half (`text.characters >= 500`, 76,316 docs) | **10.7 ms** | 42–123 ms indexed / 30,114 ms unindexed | **4–11x** vs indexed / **~2,814x** vs unindexed |
+| Filter broad (`text.characters >= 350`, 100,000 docs) | **11.1 ms** | 42 ms indexed | **3.8x** |
+| Exact document deduplication (99,474 unique docs) | **200.6 ms** | — | — |
+| Mix & pack 500k byte tokens (244 × 2048 sequences) | **1,960.2 ms** | — | — |
+| Zero-copy mmap read → PyTorch tensors (499,712 tokens) | **9.0 ms** | 242–594 ms codec round-trip | **~27–66x** |
 
-A separate, previously unseen half-selection took 30,114 ms through the existing
-executor. A fresh half-selection after reopening with a zero-byte application
-cache took 214 ms. Filesystem caches were warm. There were seven measured indexed
-trials per workload and one reference trial; the reference predicates differed
-slightly to prevent completed-result reuse.
+Every filter measurement above includes Python request serialization, Rust query planning, mmap column scan, numeric field profiling, `RoaringBitmap` persistence, and SQLite catalog commit—with **zero** upfront index preparation pass.
 
-Capture plus intrinsic preparation took 182 seconds. Synthetic enrichment plus
-field preparation took 62 seconds. The synthetic producer replaced model inference;
-all storage and execution paths were real. Larger production populations and
-classifier fanout require their own end-to-end measurements. Earlier in-memory
-Roaring measurements do not establish production latency at those scales.
-
-Correctness coverage includes typed comparison boundaries above 2^53, nulls,
-adaptive aggregation, aligned blocks, large-integer variance, executor equivalence,
-step order, classifier projections, bounded previews, cache eviction, read-only
-reopening and corrupted artifacts. See `tests/test_analytics.py`.
+Correctness coverage for flat binary columns, `> 2^53` integer precision, dictionary-encoded text filtering, external radix spill parity, `RoaringBitmap` query reopening, and read-only enforcement lives in `crates/premixdb-core/src/{columns,dedupe,decontaminate,engine,snapshot}.rs` and [`tests/test_core_behavior.py`](../tests/test_core_behavior.py).

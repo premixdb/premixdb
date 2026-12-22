@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 import struct
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from collections.abc import Sequence as SequenceABC
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from os import PathLike, fspath
 from pathlib import Path
@@ -47,6 +47,8 @@ from premixdb.expr import (
 
 if TYPE_CHECKING:
     from premixdb.torch import StreamingDataset, TorchDataset
+
+ProgressCallback = Callable[[str, int, int | None, str], None]
 
 
 # ---- Structured Profile & Sequence Records ----
@@ -135,13 +137,27 @@ class MixProfile:
 
 
 @dataclass(frozen=True)
+class TokenRange:
+    """Lazily reconstructed UTF-8 byte-range provenance for one token in a packed sequence."""
+
+    position: int
+    token_id: int
+    document_id: str | None
+    start_byte: int | None
+    end_byte: int | None
+
+
+@dataclass(frozen=True)
 class PackedSequence:
-    """One packed training sequence with lazy document-span provenance."""
+    """One packed training sequence with lazy document-span and token-byte provenance."""
 
     ordinal: int
     tokens: list[int]
     mask: list[bool]
     _spans: tuple[dict[str, object], ...]
+    _db: PremixDB | None = field(default=None, repr=False, compare=False)
+    _dataset_id: str | None = field(default=None, repr=False, compare=False)
+    _global_ordinal: int | None = field(default=None, repr=False, compare=False)
 
     def document_ids(self) -> list[str]:
         seen: dict[str, None] = {}
@@ -149,6 +165,28 @@ class PackedSequence:
             doc_id = cast(str, span["doc_id"])
             seen.setdefault(doc_id, None)
         return list(seen)
+
+    def token_ranges(self) -> list[TokenRange]:
+        """Lazily compute exact per-token UTF-8 byte offsets for this packed sequence."""
+        if self._db is None or self._dataset_id is None or self._global_ordinal is None:
+            raise ValueError("sequence is not attached to a stored dataset")
+        self._db._require_open()
+        raw = cast(
+            list[dict[str, object]],
+            json.loads(
+                self._db._engine.sequence_token_ranges_json(self._dataset_id, self._global_ordinal)
+            ),
+        )
+        return [
+            TokenRange(
+                position=cast(int, row["position"]),
+                token_id=cast(int, row["token_id"]),
+                document_id=cast(str | None, row["document_id"]),
+                start_byte=cast(int | None, row["start_byte"]),
+                end_byte=cast(int | None, row["end_byte"]),
+            )
+            for row in raw
+        ]
 
 
 def _check_uint(value: int, name: str, *, maximum: int | None = None) -> int:
@@ -290,6 +328,9 @@ class _DatasetBase:
             tokens=tokens,
             mask=mask,
             _spans=tuple(all_spans[ordinal]) if ordinal < len(all_spans) else (),
+            _db=self._db,
+            _dataset_id=self._parent_id,
+            _global_ordinal=ordinal,
         )
 
     def __iter__(self) -> Iterator[PackedSequence]:
@@ -310,7 +351,7 @@ class _DatasetBase:
         for idx in range(offset, end):
             seq = self[idx]
             active_tokens = [tok for tok, m in zip(seq.tokens, seq.mask, strict=True) if m]
-            decoded = self._db._engine.decode_tokens(active_tokens)
+            decoded = self._db._engine.decode_dataset_tokens(self._parent_id, active_tokens)
             truncated = len(decoded) > max_characters
             out.append(
                 {
@@ -568,14 +609,11 @@ class Query:
         )
 
     def _provenance(self) -> dict[str, dict[str, object]]:
-        docs = cast(list[dict[str, object]], self._raw["docs"])
-        return {
-            cast(str, d["id"]): {
-                "source_key": d["source_key"],
-                "corpus_id": d["corpus_id"],
-            }
-            for d in docs
-        }
+        self._db._require_open()
+        return cast(
+            dict[str, dict[str, object]],
+            json.loads(self._db._engine.query_provenance_json(self.id)),
+        )
 
     def mix(
         self,
@@ -708,7 +746,9 @@ class Query:
             dict[str, object],
             json.loads(
                 self._db._engine.plan_and_pack_mixture_json(
-                    json.dumps(req), tokenizer_json=tok_bytes
+                    json.dumps(req),
+                    tokenizer_json=tok_bytes,
+                    progress_callback=self._db._progress_callback,
                 )
             ),
         )
@@ -857,6 +897,7 @@ class CorpusCollection:
                     name,
                     items,
                     base_snapshot_id=base.id if base is not None else None,
+                    progress_callback=self._db._progress_callback,
                 )
             ),
         )
@@ -875,7 +916,7 @@ class PremixDB:
         *,
         storage: str | PathLike[str] | None = None,
         read_only: bool | None = None,
-        progress: bool = True,
+        progress: bool | ProgressCallback = True,
         cache_bytes: int = 128 * 1024 * 1024,
         enrichment: EnrichmentProvider | None = None,
     ) -> None:
@@ -894,12 +935,20 @@ class PremixDB:
         ro = False if read_only is None else read_only
         if type(ro) is not bool:
             raise TypeError("read_only must be boolean")
-        if type(progress) is not bool:
-            raise TypeError("progress must be boolean")
+        progress_cb: ProgressCallback | None
+        if type(progress) is bool:
+            progress_enabled = progress
+            progress_cb = None
+        elif callable(progress):
+            progress_enabled = True
+            progress_cb = progress
+        else:
+            raise TypeError("progress must be boolean or callable")
 
         self._storage = storage_str
         self._read_only = ro
-        self._progress = progress
+        self._progress = progress_enabled
+        self._progress_callback: ProgressCallback | None = progress_cb
         self._closed = False
         self._enrichment = enrichment
         self._engine = _core.Engine(storage_str, read_only=ro)
@@ -1009,5 +1058,13 @@ class PremixDB:
             "steps": plan_steps,
             "decontaminate": decontam_spec,
         }
-        raw = cast(dict[str, object], json.loads(self._engine.execute_query_json(json.dumps(plan))))
+        raw = cast(
+            dict[str, object],
+            json.loads(
+                self._engine.execute_query_json(
+                    json.dumps(plan),
+                    progress_callback=self._progress_callback,
+                )
+            ),
+        )
         return Query(self, snapshot_ids, raw)

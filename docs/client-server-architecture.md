@@ -1,14 +1,9 @@
 # Client and engine architecture: implementation and continuous validation
 
-Status: implementation plan, written October 6, 2026. The architecture described
-below is a target, not a description of functionality already implemented.
+> [!NOTE]
+> **Historical design proposal** written October 6, 2026 against the pre-Rust Python/protobuf codebase. PremixDB has since replaced the legacy Python `api/`/`runtime/`/`engine/`/`storage/`/`schemas/` and in-process protobuf layers with the embedded Rust core ([`docs/architecture.md`](architecture.md), [`docs/rust-simplification-plan.md`](rust-simplification-plan.md)). If client/server RPC is added in the future, it will wrap `crates/premixdb-core` behind a thin `tonic` gRPC service rather than splitting the removed Python runtime.
 
-This document is sufficient context for an implementation session. Implement the
-Python client/server separation, metadata replication, direct bucket uploads, and
-direct training reads in the phases below. Rust execution and cloud batch
-scheduling are subsequent work; establish their contracts now without claiming
-they have been implemented. Keep this document updated with completed phases,
-verified commands, material decisions, and remaining limitations.
+Status: target proposal, not implemented in this checkout.
 
 ## 1. Requirements and decisions
 

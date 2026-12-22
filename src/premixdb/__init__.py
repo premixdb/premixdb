@@ -19,6 +19,7 @@ from premixdb.db import (
     Snapshot,
     SnapshotProfile,
     SnapshotUnion,
+    TokenRange,
 )
 from premixdb.expr import (
     Bounds,
@@ -103,6 +104,7 @@ __all__ = [
     "SnapshotUnion",
     "Source",
     "Splits",
+    "TokenRange",
     "Tokens",
     "Topic",
     "Topology",

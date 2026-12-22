@@ -3,8 +3,10 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
+use ahash::AHashMap;
 use memmap2::Mmap;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -38,11 +40,22 @@ impl MappedBlob {
     }
 }
 
+fn file_stamp(meta: &fs::Metadata) -> (u64, u128) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime)
+}
+
 /// Content-addressed blob store backed by atomic writes and read-only mmap views.
 #[derive(Debug, Clone)]
 pub struct BlobStore {
     root: PathBuf,
     read_only: bool,
+    verified: Arc<Mutex<AHashMap<String, (u64, u128)>>>,
 }
 
 impl BlobStore {
@@ -51,7 +64,11 @@ impl BlobStore {
         if !read_only {
             fs::create_dir_all(&root)?;
         }
-        Ok(Self { root, read_only })
+        Ok(Self {
+            root,
+            read_only,
+            verified: Arc::new(Mutex::new(AHashMap::new())),
+        })
     }
 
     fn blob_path(&self, digest_hex: &str) -> Result<PathBuf> {
@@ -79,7 +96,7 @@ impl BlobStore {
             ".{digest_hex}.{}.{}.tmp",
             std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
@@ -90,7 +107,14 @@ impl BlobStore {
             file.sync_all()?;
         }
         match fs::rename(&tmp_path, &path) {
-            Ok(()) => Ok(digest_hex),
+            Ok(()) => {
+                if let Ok(meta) = fs::metadata(&path)
+                    && let Ok(mut guard) = self.verified.lock()
+                {
+                    guard.insert(digest_hex.clone(), file_stamp(&meta));
+                }
+                Ok(digest_hex)
+            }
             Err(err) => {
                 let _ = fs::remove_file(&tmp_path);
                 if path.exists() {
@@ -110,7 +134,9 @@ impl BlobStore {
             return Err(CoreError::NotFound(format!("missing blob {digest_hex}")));
         }
         let file = File::open(&path)?;
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let len = meta.len();
+        let stamp = file_stamp(&meta);
         let blob = if len == 0 {
             MappedBlob::Empty
         } else {
@@ -119,11 +145,22 @@ impl BlobStore {
             let mmap = unsafe { Mmap::map(&file)? };
             MappedBlob::Mapped(mmap)
         };
-        let actual = blake3_hex(blob.as_bytes());
-        if actual != digest_hex {
-            return Err(CoreError::Integrity(format!(
-                "blob {digest_hex} failed BLAKE3 verification (got {actual})"
-            )));
+        let already_verified = self
+            .verified
+            .lock()
+            .ok()
+            .and_then(|g| g.get(digest_hex).copied())
+            == Some(stamp);
+        if !already_verified {
+            let actual = blake3_hex(blob.as_bytes());
+            if actual != digest_hex {
+                return Err(CoreError::Integrity(format!(
+                    "blob {digest_hex} failed BLAKE3 verification (got {actual})"
+                )));
+            }
+            if let Ok(mut guard) = self.verified.lock() {
+                guard.insert(digest_hex.to_string(), stamp);
+            }
         }
         Ok(blob)
     }
