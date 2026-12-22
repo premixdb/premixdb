@@ -120,6 +120,23 @@ pub enum QueryStep {
         #[serde(default)]
         span_mode: bool,
     },
+    IndexedDedupe {
+        index_name: String,
+        #[serde(default)]
+        threshold: Option<f64>,
+        #[serde(default)]
+        order_by: Vec<OrderKey>,
+    },
+    SimilarityDedupe {
+        algorithm: String,
+        threshold: f64,
+        #[serde(default)]
+        n: usize,
+        #[serde(default)]
+        embedding_field: Option<String>,
+        #[serde(default)]
+        order_by: Vec<OrderKey>,
+    },
 }
 
 /// Complete declarative query plan over one or more snapshots.

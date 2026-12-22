@@ -610,6 +610,7 @@ dependencies = [
  "rand_chacha",
  "rand_distr",
  "rayon",
+ "regex",
  "roaring",
  "rusqlite",
  "serde",
@@ -617,6 +618,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokenizers",
+ "unicode-segmentation",
 ]
 
 [[package]]

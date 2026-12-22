@@ -1,28 +1,25 @@
-"""Marin's native hash/MinHash kernels as mergeable Arrow evidence shards."""
+"""Native Rust BLAKE3 exact hash and MinHash/LSH evidence shards (replacing marin-dupekit)."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Sequence, cast
 
+import _premixdb_core as _core
 from premixdb.contracts import Metadata
-from premixdb.enrichment.types import Document
+from premixdb.enrichment.types import Document, check_documents, positive
+from premixdb.v1 import index_pb2 as ix
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
-
-from blake3 import blake3
-
-from premixdb.enrichment.types import check_documents, package_versions, positive
-from premixdb.v1 import index_pb2 as ix
 
 
 @dataclass(frozen=True)
 class DupekitIndex:
     """All-member evidence, never a keep/drop mask or a preselected winner.
 
-    Group exact candidates by hash, then verify original text equality. Fuzzy
-    candidates join on (band ordinal, bucket); signatures estimate similarity.
+    Computed natively in Rust via `_premixdb_core.compute_minhash_lsh_json`.
     Short documents have no fuzzy evidence rather than matching empty shingles.
     """
 
@@ -41,11 +38,11 @@ class DupekitIndex:
 
     @property
     def definition(self) -> dict[str, Metadata]:
-        """Describe the pinned assets and settings that determine output identity."""
+        """Describe the pinned engine settings that determine output identity."""
         return {
-            "provider": "marin-dupekit",
+            "provider": "premixdb-rust-minhash",
             "version": 1,
-            "packages": package_versions("marin-dupekit", "pyarrow"),
+            "engine_version": _core.ENGINE_VERSION,
             "num_perms": self.num_perms,
             "num_bands": self.num_bands,
             "ngram_size": self.ngram_size,
@@ -62,24 +59,17 @@ class DupekitIndex:
         result = []
         for name, approximate in (("dupekit.exact_candidates", False), ("dupekit.lsh", True)):
             index = ix.Index(name=name, version=1, kind=ix.INDEX_LOOKUP, approximate=approximate)
-            index.id = blake3(index.SerializeToString(deterministic=True)).digest()
+            index.id = _core.blake3_digest(index.SerializeToString(deterministic=True))
             result.append(index)
         return tuple(result)
 
     cache_scope = "document"
 
     def compute(self, documents: Sequence[Document]) -> RecordBatch:
-        """Compute one result per document, preserving input order and empty documents."""
+        """Compute exact BLAKE3 hashes, MinHash signatures, and LSH buckets natively in Rust."""
         import pyarrow as pa
-        from dupekit import HashAlgorithm, Transformation, transform
 
         check_documents(documents)
-        batch = pa.record_batch(
-            {
-                "id": pa.array([doc.id for doc in documents], type=pa.string()),
-                "text": pa.array([doc.text for doc in documents], type=pa.string()),
-            }
-        )
         if not documents:
             return pa.record_batch(
                 {
@@ -89,34 +79,25 @@ class DupekitIndex:
                     "lsh_buckets": pa.array([], type=pa.list_(pa.uint64())),
                 }
             )
-        hashes = transform(batch, [Transformation.Hash("text", "exact_hash", HashAlgorithm.Blake3)])
-        # Unicode scalar length matches Dupekit's character ngrams.
-        eligible = [i for i, doc in enumerate(documents) if len(doc.text) >= self.ngram_size]
-        signatures: list[list[int] | None] = [None] * len(documents)
-        buckets: list[list[int] | None] = [None] * len(documents)
-        if eligible:
-            fuzzy = transform(
-                batch.take(pa.array(eligible)),
-                [
-                    Transformation.MinHash(
-                        "text", "minhash", self.num_perms, self.ngram_size, self.seed
-                    ),
-                    Transformation.MinHashLSH("minhash", "lsh_buckets", self.num_bands),
-                ],
-            )
-            for i, signature, bucket in zip(
-                eligible,
-                fuzzy.column("minhash").to_pylist(),
-                fuzzy.column("lsh_buckets").to_pylist(),
-            ):
-                signatures[i], buckets[i] = signature, bucket
+        raw = cast(
+            list[dict[str, object]],
+            json.loads(
+                _core.compute_minhash_lsh_json(
+                    [doc.text for doc in documents],
+                    num_perms=self.num_perms,
+                    num_bands=self.num_bands,
+                    ngram_size=self.ngram_size,
+                    seed=self.seed,
+                )
+            ),
+        )
+        exact_hashes = [bytes(cast(list[int], item["exact_hash"])) for item in raw]
+        signatures = [cast(list[int] | None, item["signature"]) for item in raw]
+        buckets = [cast(list[int] | None, item["lsh_buckets"]) for item in raw]
         return pa.record_batch(
             {
-                "id": batch.column("id"),
-                "exact_hash": pa.array(
-                    [bytes.fromhex(value) for value in hashes.column("exact_hash").to_pylist()],
-                    type=pa.binary(32),
-                ),
+                "id": pa.array([doc.id for doc in documents], type=pa.string()),
+                "exact_hash": pa.array(exact_hashes, type=pa.binary(32)),
                 "minhash": pa.array(signatures, type=pa.list_(pa.uint64())),
                 "lsh_buckets": pa.array(buckets, type=pa.list_(pa.uint64())),
             }

@@ -78,7 +78,7 @@ benchmark:
 	$(RUN) pytest tests/benchmarks -n 0 -m performance --benchmark-enable --benchmark-only --benchmark-save=local
 
 rust-develop:
-	$(RUN) maturin develop --manifest-path crates/premixdb-py/Cargo.toml
+	$(UV) run --no-sync maturin develop --manifest-path crates/premixdb-py/Cargo.toml
 
 rust-test:
 	cargo test --workspace
@@ -88,8 +88,8 @@ rust-lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 rust-check: rust-lint rust-test rust-develop
-	$(RUN) pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py -n 0
+	$(UV) run --no-sync pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py tests/test_rust_stats_and_fuzzy_dedupe.py -n 0
 
 verify-examples:
-	$(RUN) pytest tests/test_all_examples.py tests/test_readme_workflows.py -n 0
+	$(UV) run --no-sync pytest tests/test_all_examples.py tests/test_readme_workflows.py -n 0
 

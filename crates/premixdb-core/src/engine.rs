@@ -12,7 +12,10 @@ use crate::columns::{
     ColumnData, NumericSummary, filter_document_ids, filter_mask, summarize_numeric,
 };
 use crate::decontaminate::{ContaminationMatch, decontaminate};
-use crate::dedupe::{exact_document_dedupe, exact_line_dedupe};
+use crate::dedupe::{
+    MinHashConfig, exact_document_dedupe, exact_line_dedupe, minhash_lsh_dedupe,
+    similarity_cosine_dedupe, similarity_jaccard_dedupe,
+};
 use crate::error::{CoreError, Result};
 use crate::identity::{CanonicalHasher, from_hex, to_hex};
 use crate::ir::{
@@ -26,6 +29,7 @@ use crate::reader::ShardReader;
 use crate::snapshot::{
     DocumentMeta, PreviewDocument, SnapshotView, SourceRecord, capture_snapshot, truncate_chars,
 };
+use crate::stats::{compute_text_stats_batch, stats_to_columns};
 use crate::store::{CorpusRecord, DatasetRecord, SnapshotRecord, Store};
 use crate::tokenize::{
     CoreTokenizer, PackOccurrence, PackingProfile, SequenceSpan, pack_occurrences,
@@ -441,6 +445,123 @@ impl Engine {
                         } else {
                             "dedupe:document".to_string()
                         },
+                        input_documents: before,
+                        output_documents: active.len(),
+                    });
+                }
+                QueryStep::IndexedDedupe {
+                    index_name,
+                    threshold,
+                    order_by,
+                } => {
+                    for key in order_by {
+                        if !is_intrinsic_field(&key.field)
+                            && key.field != "bytes"
+                            && key.field != "characters"
+                            && key.field != "source_key"
+                        {
+                            let _ = self.load_union_column(
+                                &snap_ranges,
+                                &mut loaded_columns,
+                                &key.field,
+                            )?;
+                        }
+                    }
+                    let res = if index_name == "dupekit.exact_candidates" {
+                        exact_document_dedupe(&active, &docs, &texts, order_by, &loaded_columns)?
+                    } else if index_name == "dupekit.lsh" {
+                        let thresh = threshold.unwrap_or(0.8);
+                        minhash_lsh_dedupe(
+                            &active,
+                            &docs,
+                            &texts,
+                            MinHashConfig::default(),
+                            thresh,
+                            order_by,
+                            &loaded_columns,
+                        )?
+                    } else {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "unknown dedupe index {index_name:?}"
+                        )));
+                    };
+                    active = res.kept;
+                    dropped_duplicates.extend(res.dropped_to_kept);
+                    step_profiles.push(QueryStepProfile {
+                        kind: format!("indexed_dedupe:{index_name}"),
+                        input_documents: before,
+                        output_documents: active.len(),
+                    });
+                }
+                QueryStep::SimilarityDedupe {
+                    algorithm,
+                    threshold,
+                    n,
+                    embedding_field,
+                    order_by,
+                } => {
+                    for key in order_by {
+                        if !is_intrinsic_field(&key.field)
+                            && key.field != "bytes"
+                            && key.field != "characters"
+                            && key.field != "source_key"
+                        {
+                            let _ = self.load_union_column(
+                                &snap_ranges,
+                                &mut loaded_columns,
+                                &key.field,
+                            )?;
+                        }
+                    }
+                    let res = match algorithm.as_str() {
+                        "jaccard" => similarity_jaccard_dedupe(
+                            &active,
+                            &docs,
+                            &texts,
+                            if *n == 0 { 5 } else { *n },
+                            *threshold,
+                            order_by,
+                            &loaded_columns,
+                        )?,
+                        "cosine" => {
+                            let field = embedding_field.as_deref().ok_or_else(|| {
+                                CoreError::InvalidArgument(
+                                    "cosine similarity dedupe requires an embedding_field"
+                                        .to_string(),
+                                )
+                            })?;
+                            let col = self
+                                .load_union_column(&snap_ranges, &mut loaded_columns, field)?
+                                .ok_or_else(|| {
+                                    CoreError::NotFound(format!(
+                                        "embedding column {field:?} not found"
+                                    ))
+                                })?;
+                            let ColumnData::Vector { values, .. } = col else {
+                                return Err(CoreError::InvalidArgument(format!(
+                                    "column {field:?} is not a vector column"
+                                )));
+                            };
+                            similarity_cosine_dedupe(
+                                &active,
+                                &docs,
+                                &texts,
+                                &values,
+                                *threshold,
+                                order_by,
+                                &loaded_columns,
+                            )?
+                        }
+                        other => {
+                            return Err(CoreError::InvalidArgument(format!(
+                                "unknown similarity dedupe algorithm {other:?}"
+                            )));
+                        }
+                    };
+                    active = res.kept;
+                    dropped_duplicates.extend(res.dropped_to_kept);
+                    step_profiles.push(QueryStepProfile {
+                        kind: format!("similarity_dedupe:{algorithm}"),
                         input_documents: before,
                         output_documents: active.len(),
                     });
@@ -910,6 +1031,22 @@ impl Engine {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// Compute and persist all 16 native Rust `datatrove.*` text statistics columns for a snapshot.
+    pub fn compute_text_stats_columns(&self, snapshot_id: &str) -> Result<()> {
+        let view = self.load_snapshot(snapshot_id)?;
+        let texts: Result<Vec<String>> = (0..view.len())
+            .map(|i| Ok(view.text(i)?.to_string()))
+            .collect();
+        let stats = compute_text_stats_batch(&texts?);
+        let cols = stats_to_columns(&stats);
+        for (name, col) in cols {
+            if !self.store.is_read_only() {
+                self.save_column(snapshot_id, &name, &col)?;
+            }
+        }
+        Ok(())
+    }
+
     fn load_union_column(
         &self,
         snap_ranges: &[(String, usize, usize)],
@@ -921,8 +1058,26 @@ impl Engine {
         }
         let mut per_snap = Vec::with_capacity(snap_ranges.len());
         for (snap_id, _, _) in snap_ranges {
-            let Some(col) = self.load_column(snap_id, field_name)? else {
-                return Ok(None);
+            let col = match self.load_column(snap_id, field_name)? {
+                Some(existing) => existing,
+                None if field_name.starts_with("datatrove.") => {
+                    let view = self.load_snapshot(snap_id)?;
+                    let texts: Result<Vec<String>> = (0..view.len())
+                        .map(|i| Ok(view.text(i)?.to_string()))
+                        .collect();
+                    let stats = compute_text_stats_batch(&texts?);
+                    let mut cols = stats_to_columns(&stats);
+                    if !self.store.is_read_only() {
+                        for (name, c) in &cols {
+                            self.save_column(snap_id, name, c)?;
+                        }
+                    }
+                    let Some(computed) = cols.remove(field_name) else {
+                        return Ok(None);
+                    };
+                    computed
+                }
+                None => return Ok(None),
             };
             per_snap.push(col);
         }

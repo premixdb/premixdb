@@ -54,7 +54,9 @@ def ensure_columns(
     missing = [
         name
         for name in dict.fromkeys(field_names)
-        if name not in intrinsic and not engine.has_column(snapshot_id, name)
+        if name not in intrinsic
+        and not name.startswith("datatrove.")
+        and not engine.has_column(snapshot_id, name)
     ]
     if not missing:
         return

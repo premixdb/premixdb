@@ -15,34 +15,36 @@ dependencies = [
     "ipython>=9.17.1,<10",
     "tokenizers>=0.22,<0.23.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "tokenizers>=0.23.1,<0.24; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    # Stats and language detection use these parts of DataTrove. Its full
-    # processing extra also installs NLTK, which has an unpatched advisory.
-    "datatrove==0.3.0; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "datatrove==0.10.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "numpy>=1.26,<2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "fasteners>=0.19",
+    "pyroaring>=1.2,<2",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.2,<2.3; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "torch>=2.5,<3; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+]
+models = [
+    "numpy>=1.26,<2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "numpy>=2,<3; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "fasttext-wheel==0.9.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "fasttext-numpy2-wheel>=0.9.2; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "regex>=2025.10.22",
-    "tldextract>=5.3,<6",
-    "spacy>=3.8,<4",
-    "fsspec[http]>=2023.12.0",
-    "marin-dupekit==0.1.1",
-    "pyarrow>=18,<24",
-    "pyroaring>=1.2,<2",
     # Intel macOS has no PyTorch wheels newer than 2.2.2. Transformers 5
     # disables that backend, so keep this platform on the compatible 4.x line.
     "transformers==4.57.6; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "transformers>=5.10,<6; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "sentence-transformers>=5.7,<6",
-    "torch>=2.2,<2.3; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "torch>=2.5,<3; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "einops>=0.8,<1",
+]
+huggingface = [
     "datasets>=5.0.1,<6",
 ]
-
-[project.optional-dependencies]
-huggingface = []  # Compatibility spelling; Hub capture is included in the base install.
+legacy = [
+    "pyarrow>=18,<24",
+]
+all = [
+    "premixdb[torch,models,huggingface,legacy]",
+]
 
 [project.scripts]
 premixdb = "premixdb.cli.main:main"

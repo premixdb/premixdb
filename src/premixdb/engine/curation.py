@@ -15,6 +15,7 @@ from typing import (
     ContextManager,
     Iterable,
     Iterator,
+    Mapping,
     Protocol,
     Sequence,
 )
@@ -39,8 +40,54 @@ from blake3 import blake3
 from premixdb.engine.identity import identity_domain
 from premixdb.engine.mixing import _domain_key, allocations
 from premixdb.engine.snapshots import Document
-from premixdb.engine.spill import cosine_edges as cosine_edges
-from premixdb.engine.spill import jaccard_edges as jaccard_edges
+
+
+def jaccard_edges(
+    documents: list[SelectedDocument],
+    n: int,
+    threshold: float,
+    candidates: Iterable[Edge] | None = None,
+) -> Iterator[Edge]:
+    import _premixdb_core as _core
+
+    id_to_idx = {doc.id: i for i, doc in enumerate(documents)}
+    cand_indices: list[tuple[int, int]] | None = None
+    if candidates is not None:
+        cand_indices = []
+        for a, b in candidates:
+            ia = id_to_idx.get(a)
+            ib = id_to_idx.get(b)
+            if ia is not None and ib is not None and ia != ib:
+                cand_indices.append((ia, ib))
+    for i, j in _core.jaccard_edges(
+        [doc.text for doc in documents], n=n, threshold=threshold, candidates=cand_indices
+    ):
+        a_id, b_id = documents[i].id, documents[j].id
+        yield (a_id, b_id) if a_id < b_id else (b_id, a_id)
+
+
+def cosine_edges(
+    vectors: Mapping[str, Sequence[float] | None] | Iterable[tuple[str, Sequence[float] | None]],
+    threshold: float,
+    selected: set[str] | None = None,
+) -> Iterator[Edge]:
+    import _premixdb_core as _core
+
+    if isinstance(vectors, Mapping):
+        rows: list[tuple[str, Sequence[float] | None]] = [(str(k), v) for k, v in vectors.items()]
+    else:
+        rows = list(vectors)
+    ids: list[str] = []
+    vecs: list[list[float] | None] = []
+    for doc_id, vec in rows:
+        if vec is None or (selected is not None and doc_id not in selected):
+            continue
+        ids.append(doc_id)
+        vecs.append([float(v) for v in vec])
+    for i, j in _core.cosine_edges(vecs, threshold=threshold):
+        a_id, b_id = ids[i], ids[j]
+        yield (a_id, b_id) if a_id < b_id else (b_id, a_id)
+
 
 type SelectedDocument = Document | RetainedDocument
 type Unit = bytes | tuple[str, ...]
@@ -223,23 +270,22 @@ def greedy(
     provenance: dict[str, Provenance],
     ordinal: int,
 ) -> list[SelectedDocument]:
-    from premixdb.engine.spill import edge_database
+    import _premixdb_core as _core
 
-    result = []
-    with edge_database(edges) as database:
-        for document in ordering(documents, orders, values):
-            winner = database.execute(
-                "SELECT k.id FROM kept k JOIN (SELECT b AS id FROM edges WHERE a=? UNION SELECT a AS id FROM edges WHERE b=?) n ON k.id=n.id ORDER BY k.rank LIMIT 1",
-                (document.id, document.id),
-            ).fetchone()
-            if winner is not None:
-                provenance[document.id]["selection"] = dict(
-                    kind="duplicate", step=ordinal, kept=winner[0]
-                )
-            else:
-                database.execute("INSERT INTO kept VALUES (?,?)", (document.id, len(result)))
-                result.append(document)
-    return result
+    ordered = ordering(documents, orders, values)
+    id_to_idx = {doc.id: i for i, doc in enumerate(ordered)}
+    idx_edges: list[tuple[int, int]] = []
+    for a, b in edges:
+        ia = id_to_idx.get(a)
+        ib = id_to_idx.get(b)
+        if ia is not None and ib is not None and ia != ib:
+            idx_edges.append((ia, ib))
+    kept_indices, dropped = _core.greedy_dedupe(len(ordered), idx_edges, list(range(len(ordered))))
+    for dropped_idx, winner_idx in dropped.items():
+        provenance[ordered[dropped_idx].id]["selection"] = dict(
+            kind="duplicate", step=ordinal, kept=ordered[winner_idx].id
+        )
+    return [ordered[i] for i in kept_indices]
 
 
 def intrinsic_value(document: SelectedDocument, field: q.IntrinsicField) -> int | str:

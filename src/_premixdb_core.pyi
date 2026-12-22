@@ -7,6 +7,44 @@ def blake3_digest(data: bytes) -> bytes: ...
 def blake3_hex(data: bytes) -> str: ...
 def feistel_permutation(index: int, count: int, seed: int) -> int: ...
 def corpus_id(name: str) -> str: ...
+def compute_text_stats_json(texts: list[str]) -> str: ...
+def compute_minhash_lsh_json(
+    texts: list[str],
+    *,
+    num_perms: int = 128,
+    num_bands: int = 16,
+    ngram_size: int = 5,
+    seed: int = 42,
+) -> str: ...
+def minhash_lsh_candidates(
+    texts: list[str],
+    *,
+    num_perms: int = 128,
+    num_bands: int = 16,
+    ngram_size: int = 5,
+    seed: int = 42,
+) -> list[tuple[int, int]]: ...
+def jaccard_edges(
+    texts: list[str],
+    *,
+    n: int = 5,
+    threshold: float = 0.8,
+    candidates: list[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]]: ...
+def cosine_edges(
+    vectors: list[list[float] | None], *, threshold: float = 0.9
+) -> list[tuple[int, int]]: ...
+def greedy_dedupe(
+    num_docs: int, edges: list[tuple[int, int]], order: list[int]
+) -> tuple[list[int], dict[int, int]]: ...
+def gopher_filter_texts(texts: list[str]) -> list[bool]: ...
+def c4_filter_texts(
+    texts: list[str],
+    *,
+    min_num_sentences: int = 3,
+    min_words_per_line: int = 5,
+    badwords_pattern: str | None = None,
+) -> list[str | None]: ...
 
 class ShardReader:
     @property

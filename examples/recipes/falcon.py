@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 
 import premixdb as p
 
-from ._common import filtered_sources, gopher_filters
+from ._common import gopher_sources
 
 # Falcon series report §5.1, Table 15: https://arxiv.org/abs/2311.16867.
 # These are production-model fractions, not the web-only RefinedWeb experiment.
@@ -27,7 +27,7 @@ WEIGHTS = {
 
 def sources(crawl: Iterable[p.Source]) -> Iterator[p.Source]:
     """Apply published MassiveWeb quality/repetition rules to extracted English text."""
-    return filtered_sources(crawl, gopher_filters())
+    return gopher_sources(crawl)
 
 
 def query(snapshot: p.Snapshot, *, similarity: float = 0.8) -> p.Query:

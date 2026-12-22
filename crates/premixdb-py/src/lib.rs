@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use pyo3::exceptions::{PyFileNotFoundError, PyIOError, PyPermissionError, PyValueError};
@@ -5,9 +6,15 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use premixdb_core::columns::ColumnData;
+use premixdb_core::dedupe::{
+    MinHashConfig, compute_minhash_lsh_evidence, cosine_edges as core_cosine_edges,
+    greedy_csr_dedupe, jaccard_edges as core_jaccard_edges,
+    minhash_lsh_candidates as core_minhash_lsh_candidates,
+};
 use premixdb_core::engine::MixRequest;
 use premixdb_core::ir::QueryPlan;
 use premixdb_core::snapshot::{SourceRecord, corpus_id_for_name, read_jsonl_records};
+use premixdb_core::stats::{c4_filter_batch, compute_text_stats_batch, gopher_filter_batch};
 use premixdb_core::{CoreError, CoreTokenizer, ENGINE_VERSION, Engine as CoreEngine, ShardReader};
 
 fn to_py_err(error: CoreError) -> PyErr {
@@ -441,6 +448,125 @@ impl PyEngine {
     }
 }
 
+/// Compute all 16 `datatrove.*` text & word statistics in parallel in Rust (returns JSON list).
+#[pyfunction]
+fn compute_text_stats_json(py: Python<'_>, texts: Vec<String>) -> PyResult<String> {
+    py.allow_threads(|| {
+        let stats = compute_text_stats_batch(&texts);
+        serde_json::to_string(&stats).map_err(CoreError::from)
+    })
+    .map_err(to_py_err)
+}
+
+/// Compute BLAKE3 exact hash + MinHash signatures + LSH band buckets in parallel in Rust.
+#[pyfunction]
+#[pyo3(signature = (texts, *, num_perms=128, num_bands=16, ngram_size=5, seed=42))]
+fn compute_minhash_lsh_json(
+    py: Python<'_>,
+    texts: Vec<String>,
+    num_perms: usize,
+    num_bands: usize,
+    ngram_size: usize,
+    seed: u64,
+) -> PyResult<String> {
+    let config = MinHashConfig {
+        num_perms,
+        num_bands,
+        ngram_size,
+        seed,
+    };
+    py.allow_threads(|| {
+        let evidence = compute_minhash_lsh_evidence(&texts, config)?;
+        serde_json::to_string(&evidence).map_err(CoreError::from)
+    })
+    .map_err(to_py_err)
+}
+
+/// Discover LSH candidate pairs `(a, b)` sharing at least one MinHash band bucket.
+#[pyfunction]
+#[pyo3(signature = (texts, *, num_perms=128, num_bands=16, ngram_size=5, seed=42))]
+fn minhash_lsh_candidates(
+    py: Python<'_>,
+    texts: Vec<String>,
+    num_perms: usize,
+    num_bands: usize,
+    ngram_size: usize,
+    seed: u64,
+) -> PyResult<Vec<(u32, u32)>> {
+    let config = MinHashConfig {
+        num_perms,
+        num_bands,
+        ngram_size,
+        seed,
+    };
+    py.allow_threads(|| core_minhash_lsh_candidates(&texts, config))
+        .map_err(to_py_err)
+}
+
+/// Compute verified word n-gram Jaccard edges `(a, b)` with `score >= threshold`.
+#[pyfunction]
+#[pyo3(signature = (texts, *, n=5, threshold=0.8, candidates=None))]
+fn jaccard_edges(
+    py: Python<'_>,
+    texts: Vec<String>,
+    n: usize,
+    threshold: f64,
+    candidates: Option<Vec<(u32, u32)>>,
+) -> PyResult<Vec<(u32, u32)>> {
+    py.allow_threads(|| core_jaccard_edges(&texts, n, threshold, candidates.as_deref()))
+        .map_err(to_py_err)
+}
+
+/// Compute verified cosine similarity edges `(a, b)` with `cosine >= threshold`.
+#[pyfunction]
+#[pyo3(signature = (vectors, *, threshold=0.9))]
+fn cosine_edges(
+    py: Python<'_>,
+    vectors: Vec<Option<Vec<f64>>>,
+    threshold: f64,
+) -> PyResult<Vec<(u32, u32)>> {
+    py.allow_threads(|| core_cosine_edges(&vectors, threshold))
+        .map_err(to_py_err)
+}
+
+/// Run O(V + E) CSR adjacency-list greedy deduplication in `order`.
+#[pyfunction]
+fn greedy_dedupe(
+    py: Python<'_>,
+    num_docs: usize,
+    edges: Vec<(u32, u32)>,
+    order: Vec<u32>,
+) -> (Vec<u32>, HashMap<u32, u32>) {
+    py.allow_threads(|| greedy_csr_dedupe(num_docs, &edges, &order))
+}
+
+/// Apply MassiveWeb/Gopher quality + repetition heuristics in parallel in Rust.
+#[pyfunction]
+fn gopher_filter_texts(py: Python<'_>, texts: Vec<String>) -> Vec<bool> {
+    py.allow_threads(|| gopher_filter_batch(&texts))
+}
+
+/// Apply T5/C4 line cleaning & sentence/word filters in parallel in Rust.
+#[pyfunction]
+#[pyo3(signature = (texts, *, min_num_sentences=3, min_words_per_line=5, badwords_pattern=None))]
+fn c4_filter_texts(
+    py: Python<'_>,
+    texts: Vec<String>,
+    min_num_sentences: usize,
+    min_words_per_line: usize,
+    badwords_pattern: Option<String>,
+) -> PyResult<Vec<Option<String>>> {
+    py.allow_threads(|| {
+        c4_filter_batch(
+            &texts,
+            min_num_sentences,
+            min_words_per_line,
+            badwords_pattern.as_deref(),
+        )
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _premixdb_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("ENGINE_VERSION", ENGINE_VERSION)?;
@@ -449,6 +575,14 @@ fn _premixdb_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(blake3_hex, module)?)?;
     module.add_function(wrap_pyfunction!(feistel_permutation, module)?)?;
     module.add_function(wrap_pyfunction!(corpus_id, module)?)?;
+    module.add_function(wrap_pyfunction!(compute_text_stats_json, module)?)?;
+    module.add_function(wrap_pyfunction!(compute_minhash_lsh_json, module)?)?;
+    module.add_function(wrap_pyfunction!(minhash_lsh_candidates, module)?)?;
+    module.add_function(wrap_pyfunction!(jaccard_edges, module)?)?;
+    module.add_function(wrap_pyfunction!(cosine_edges, module)?)?;
+    module.add_function(wrap_pyfunction!(greedy_dedupe, module)?)?;
+    module.add_function(wrap_pyfunction!(gopher_filter_texts, module)?)?;
+    module.add_function(wrap_pyfunction!(c4_filter_texts, module)?)?;
     module.add_class::<PyShardReader>()?;
     module.add_class::<PyEngine>()?;
     Ok(())
