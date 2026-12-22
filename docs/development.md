@@ -34,6 +34,10 @@ uv run --locked pytest tests/test_cli.py
 | `make publish` | Build, validate, and upload to PyPI |
 | `make audit` | Locked runtime dependencies |
 | `make benchmark` | Local CPU benchmarks |
+| `make rust-develop` | Build and install the Rust PyO3 extension into the active venv |
+| `make rust-test` | Run Cargo workspace unit tests |
+| `make rust-lint` | Run `cargo fmt --check` and `cargo clippy` across the Rust workspace |
+| `make rust-check` | Run Rust lint, unit tests, and PyO3 extension smoke tests |
 
 `make check` runs the full quality suite. Local iteration can use individual
 commands. There are no commit or push hooks.
