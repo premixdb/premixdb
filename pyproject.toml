@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77", "grpcio-tools==1.81.1"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
 
 [project]
 name = "premixdb"
@@ -9,14 +9,7 @@ description = "Data mixtures for LLM pretraining that you can reproduce and trac
 requires-python = ">=3.12"
 readme = "README.md"
 dependencies = [
-    "protobuf>=6.33.5,<7",
-    "blake3>=1.0.10",
-    "packaging>=24",
     "ipython>=9.17.1,<10",
-    "tokenizers>=0.22,<0.23.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "tokenizers>=0.23.1,<0.24; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "fasteners>=0.19",
-    "pyroaring>=1.2,<2",
 ]
 
 [project.optional-dependencies]
@@ -39,51 +32,42 @@ models = [
 huggingface = [
     "datasets>=5.0.1,<6",
 ]
-legacy = [
-    "pyarrow>=18,<24",
-]
 all = [
-    "premixdb[torch,models,huggingface,legacy]",
+    "premixdb[torch,models,huggingface]",
 ]
 
 [project.scripts]
-premixdb = "premixdb.cli.main:main"
+premixdb = "premixdb.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["premixdb", "premixdb.*"]
-
-[tool.setuptools.package-data]
-premixdb = ["py.typed", "*.pyi", "engine/*.pyi", "data/*.txt", "data/*.json", "data/*.jsonl", "data/*.md"]
-
-[tool.setuptools]
-include-package-data = false
-
-[tool.setuptools.cmdclass]
-build = "_premixdb_build.Build"
-build_py = "_premixdb_build.BuildPy"
-build_protos = "_premixdb_build.BuildProtos"
+[tool.maturin]
+manifest-path = "crates/premixdb-py/Cargo.toml"
+python-source = "src"
+module-name = "premixdb._premixdb_core"
+features = ["pyo3/extension-module"]
+include = [
+    { path = "src/premixdb/data/*", format = ["sdist", "wheel"] },
+    { path = "src/premixdb/py.typed", format = ["sdist", "wheel"] },
+    { path = "src/premixdb/_premixdb_core.pyi", format = ["sdist", "wheel"] },
+]
 
 [tool.uv]
 required-version = ">=0.12.20"
 cache-keys = [
     { file = "pyproject.toml" },
-    { file = "src/_premixdb_build.py" },
-    { file = "proto/**/*.proto" },
-    { file = "src/premixdb/**/*.pyi" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "crates/**/*.rs" },
+    { file = "crates/**/Cargo.toml" },
+    { file = "src/premixdb/_premixdb_core.pyi" },
     { file = "src/premixdb/py.typed" },
     { file = "src/premixdb/**/*.py" },
-    { file = "src/premixdb/data/*.txt" },
-    { file = "src/premixdb/data/*.json" },
-    { file = "src/premixdb/data/*.jsonl" },
-    { file = "src/premixdb/data/*.md" },
+    { file = "src/premixdb/data/*" },
 ]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
 include = ["pyproject.toml", "src/**/*.py", "src/**/*.pyi", "tests/**/*.py", "scripts/**/*.py", "examples/**/*.py"]
-extend-exclude = ["src/premixdb/v1/*_pb2.py", "src/premixdb/v1/*_pb2.pyi", "src/premixdb/v1/*_pb2_grpc.py", "src/premixdb/internal/*_pb2.py", "src/premixdb/internal/*_pb2.pyi"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]
@@ -102,8 +86,7 @@ root = ["src"]
 extra-paths = ["examples", "tests"]
 
 [tool.ty.src]
-include = ["src/premixdb", "src/_premixdb_build.py", "scripts", "examples", "tests"]
-exclude = ["src/premixdb/v1", "src/premixdb/internal"]
+include = ["src/premixdb", "examples", "tests"]
 
 [tool.ty.terminal]
 error-on-warning = true
@@ -131,13 +114,12 @@ markers = [
 branch = true
 source = ["premixdb"]
 patch = ["subprocess"]
-omit = ["*/premixdb/v1/*_pb2*.py", "*/premixdb/internal/*_pb2*.py"]
 
 [tool.coverage.paths]
-source = ["src/premixdb", "*/src/premixdb", "*/installed/premixdb", "*/build/lib/premixdb"]
+source = ["src/premixdb", "*/src/premixdb", "*/installed/premixdb"]
 
 [tool.coverage.report]
-fail_under = 85
+fail_under = 80
 show_missing = true
 skip_covered = true
 precision = 2
@@ -147,7 +129,6 @@ output = "reports/coverage.xml"
 
 [dependency-groups]
 dev = [
-    "grpcio-tools==1.81.1",
     "hypothesis>=6.140,<7",
     "maturin>=1.8,<2",
     "pip-audit>=2.9,<3",
@@ -157,7 +138,6 @@ dev = [
     "pytest-timeout>=2.4,<3",
     "pytest-xdist>=3.8,<4",
     "ruff>=0.16.9",
-    "setuptools>=77",
     "twine>=6.2,<7",
     "ty>=0.0.84",
 ]

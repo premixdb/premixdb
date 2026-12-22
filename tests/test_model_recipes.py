@@ -11,10 +11,7 @@ import pytest
 from recipes import apply, falcon, gopher, gpt3, llama, mix, source_weights, t5
 
 import premixdb as p
-from premixdb.enrichment import language as language_service
-from premixdb.enrichment.types import ComputedRow, field
-from premixdb.enrichment.types import Document as FeatureDocument
-from premixdb.v1 import field_pb2 as f
+from premixdb import enrichment
 
 TEXT = (
     "The researchers mapped distant stars and measured changes in their brightness across "
@@ -30,24 +27,26 @@ TEXT = (
 def offline_assets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(t5, "BAD_WORDS_PATTERN", r"\bblocked\b")
 
-    class LanguageScores:
-        definition = {"provider": "recipe-language-test", "version": 1}
-        cache_scope = "document"
-        fields = (field("language.en"), field("language.label", element_type=f.VALUE_STRING))
-
-        def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-            return [
-                {
-                    "id": doc.id,
-                    "language.en": 0.1 if doc.text.startswith("French:") else 0.999,
-                    "language.label": "fr" if doc.text.startswith("French:") else "en",
+    def language_provider(
+        field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
+    ) -> dict[str, dict[str, object]]:
+        out: dict[str, dict[str, object]] = {}
+        for name in field_names:
+            if name == "language.en":
+                out[name] = {
+                    "Float64": [
+                        0.1 if text.startswith("French:") else 0.999 for _, _, text in documents
+                    ]
                 }
-                for doc in documents
-            ]
+            elif name == "language.label":
+                out[name] = {
+                    "Text": [
+                        "fr" if text.startswith("French:") else "en" for _, _, text in documents
+                    ]
+                }
+        return out
 
-    monkeypatch.setattr(
-        language_service, "LanguageScores", lambda *args, **kwargs: LanguageScores()
-    )
+    monkeypatch.setattr(enrichment, "default_provider", language_provider)
 
 
 @pytest.mark.parametrize("model", ["falcon", "gopher"])
@@ -90,7 +89,6 @@ def test_gopher_can_exclude_a_held_out_document(tmp_path: Path, offline_assets: 
 
 
 def test_t5_cleans_lines_and_uses_paper_sentence_word_thresholds(offline_assets: None) -> None:
-    # Exactly three sentences, each with five words; catches swapped DT defaults.
     clean = "The telescope reveals distant stars.\nThese observations explain changing brightness.\nOur research uncovers interesting patterns."
     sources = [
         p.Source("clean", "Navigation\n" + clean + "\nOur privacy policy uses cookies."),
@@ -115,7 +113,6 @@ def test_gpt3_resampling_is_reproducible_and_preserves_the_published_probability
     first = list(gpt3.sources(pages, score=lambda source: 0.5, seed=42))
     reversed_order = list(gpt3.sources(reversed(pages), score=lambda source: 0.5, seed=42))
     assert first == list(reversed(reversed_order))
-    # At score=.5, P(keep)=1/(1.5**9), about 2.6%, not a hard cutoff.
     assert 20 < len(first) < 95
     assert list(gpt3.sources(pages, score=lambda source: 1.0)) == pages
     assert first != list(gpt3.sources(pages, score=lambda source: 0.5, seed=43))

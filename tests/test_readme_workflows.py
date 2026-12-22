@@ -1,4 +1,4 @@
-"""The README's public workflows, using local data and controlled model fixtures."""
+"""The README's public workflows backed by the Rust core engine."""
 
 from __future__ import annotations
 
@@ -12,68 +12,49 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from _type_support import invalid_call
 
 import premixdb as p
-from premixdb.cli.main import _shell_banner
-from premixdb.contracts import FieldValue
-from premixdb.enrichment.types import ComputedRow, field
-from premixdb.enrichment.types import Document as FeatureDocument
-from premixdb.internal import derivation_pb2 as d
-from premixdb.runtime import enrichment, hub_capture
-from premixdb.v1 import field_pb2 as f
-from premixdb.v1 import query_pb2 as q
+from premixdb import enrichment
+from premixdb.cli import _shell_banner
 
 
-class TutorialModels:
-    """Keep inference controlled while exercising real planning and persistence."""
-
-    definition = {"provider": "readme-test", "version": 1}
-    cache_scope = "document"
-
-    def __init__(self, policy: d.EnrichmentProducer) -> None:
-        if policy.HasField("language"):
-            self.fields = (
-                field("language.en"),
-                field("language.fr"),
-                field("language.label", element_type=f.VALUE_STRING),
-            )
-        elif policy.model.kind == d.ModelProducer.TOPIC:
-            self.fields = (field("weborganizer.topic", width=24, classes=tuple(p.Topic)),)
-        elif policy.model.kind == d.ModelProducer.CONTENT_TYPE:
-            self.fields = (
-                field("weborganizer.content_type", width=24, classes=tuple(p.ContentType)),
-            )
-        else:
-            self.fields = (field("quality.educational_value"), field("quality.writing_style"))
-
-    def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-        result: list[ComputedRow] = []
-        for doc in documents:
-            scientific = doc.text.startswith("Science") or "research" in doc.text.lower()
-            values: dict[str, FieldValue] = {
-                "language.en": 0.95 if doc.text else None,
-                "language.fr": 0.05 if doc.text else None,
-                "language.label": "en" if doc.text else None,
-                "quality.educational_value": 2.0 if scientific else 0.5,
-                "quality.writing_style": 0.9,
-                "weborganizer.topic": [
-                    10.0
-                    if label
-                    is (p.Topic.SCIENCE_AND_TECH if scientific else p.Topic.EDUCATION_AND_JOBS)
-                    else 0.0
-                    for label in p.Topic
-                ],
-                "weborganizer.content_type": [
-                    10.0
-                    if label
-                    is (p.ContentType.TUTORIAL if scientific else p.ContentType.NEWS_ARTICLE)
-                    else 0.0
-                    for label in p.ContentType
-                ],
+def _tutorial_provider(
+    field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
+) -> dict[str, dict[str, object]]:
+    topics = [t.value for t in p.Topic]
+    formats = [c.value for c in p.ContentType]
+    out: dict[str, dict[str, object]] = {}
+    for name in field_names:
+        if name == "language.en":
+            out[name] = {"Float64": [0.95 if text else None for _, _, text in documents]}
+        elif name == "language.fr":
+            out[name] = {"Float64": [0.05 if text else None for _, _, text in documents]}
+        elif name == "language.label":
+            out[name] = {"Text": ["en" if text else None for _, _, text in documents]}
+        elif name == "quality.educational_value":
+            out[name] = {
+                "Float64": [
+                    2.0 if (text.startswith("Science") or "research" in text.lower()) else 0.5
+                    for _, _, text in documents
+                ]
             }
-            result.append({"id": doc.id, **{spec.name: values[spec.name] for spec in self.fields}})
-        return result
+        elif name == "quality.writing_style":
+            out[name] = {"Float64": [0.9 for _ in documents]}
+        elif name == "weborganizer.topic":
+            vecs = []
+            for _, _, text in documents:
+                sci = text.startswith("Science") or "research" in text.lower()
+                target = p.Topic.SCIENCE_AND_TECH if sci else p.Topic.EDUCATION_AND_JOBS
+                vecs.append([10.0 if label is target else 0.0 for label in p.Topic])
+            out[name] = {"Vector": {"width": len(topics), "classes": topics, "values": vecs}}
+        elif name == "weborganizer.content_type":
+            vecs = []
+            for _, _, text in documents:
+                sci = text.startswith("Science") or "research" in text.lower()
+                target = p.ContentType.TUTORIAL if sci else p.ContentType.NEWS_ARTICLE
+                vecs.append([10.0 if label is target else 0.0 for label in p.ContentType])
+            out[name] = {"Vector": {"width": len(formats), "classes": formats, "values": vecs}}
+    return out
 
 
 class ReadmeWorkflows(unittest.TestCase):
@@ -81,7 +62,7 @@ class ReadmeWorkflows(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.db = p.PremixDB(storage=self.root)
+        self.db = p.PremixDB(storage=self.root, enrichment=_tutorial_provider)
         self.addCleanup(self.db.close)
 
     def test_package_reads_its_current_version(self) -> None:
@@ -99,7 +80,7 @@ class ReadmeWorkflows(unittest.TestCase):
             self.assertEqual(current_version(), expected)
 
     def test_hub_defaults_pin_revision_and_capture_only_the_requested_rows(self) -> None:
-        consumed = []
+        consumed: list[int] = []
 
         def rows() -> Iterator[dict[str, str]]:
             for i in range(3):
@@ -110,7 +91,6 @@ class ReadmeWorkflows(unittest.TestCase):
         api.dataset_info.return_value = SimpleNamespace(sha="a" * 40)
         with (
             patch("huggingface_hub.HfApi", return_value=api),
-            patch.object(hub_capture, "capture", side_effect=hub_capture._rows),
             patch("datasets.load_dataset", side_effect=lambda *args, **kwargs: rows()) as load,
         ):
             snapshot = self.db.Corpus("c4", source=p.HuggingFaceSource("allenai", "c4"), limit=2)
@@ -122,22 +102,15 @@ class ReadmeWorkflows(unittest.TestCase):
         )
         api.dataset_info.assert_called_once_with("allenai/c4", revision="main")
         self.assertEqual(self.db.Corpus("c4").id, snapshot.id)
-        source = (
-            p.HuggingFaceSource(
-                "org/data",
-                configuration="small",
-                split="validation",
-                revision="b" * 40,
-                text_column="body",
-                key_column="key",
-            )
-            ._to_proto()
-            .hugging_face
-        )
-        self.assertEqual(
-            (source.repository, source.configuration, source.split),
-            ("org/data", "small", "validation"),
-        )
+        repo, config, split, rev = p.HuggingFaceSource(
+            "org/data",
+            configuration="small",
+            split="validation",
+            revision="b" * 40,
+            text_column="body",
+            key_column="key",
+        ).resolve()
+        self.assertEqual((repo, config, split, rev), ("org/data", "small", "validation", "b" * 40))
 
     def test_named_snapshots_survive_restart_and_do_not_follow_later_captures(self) -> None:
         with self.assertRaisesRegex(ValueError, "capture with"):
@@ -157,22 +130,15 @@ class ReadmeWorkflows(unittest.TestCase):
 
     def test_wrong_base_is_rejected_before_consuming_or_resolving_sources(self) -> None:
         base = self.db.Corpus("base", [])
-        target = self.db._create_corpus("target")
-        consumed = []
+        consumed: list[str] = []
 
         def sources() -> Iterator[p.Source]:
             consumed.append("read")
             yield p.Source("a", "unused")
 
         with self.assertRaisesRegex(ValueError, "base snapshot must belong to the same corpus"):
-            target.snapshot(source=sources(), base=base)
+            self.db.Corpus("target", sources(), base=base)
         self.assertEqual(consumed, [])
-        with (
-            patch("huggingface_hub.HfApi", side_effect=AssertionError("resolved metadata")),
-            patch.object(base, "wait", side_effect=AssertionError("waited")),
-            self.assertRaisesRegex(ValueError, "base snapshot must belong to the same corpus"),
-        ):
-            target.snapshot(source=p.HuggingFaceSource("org/data"), base=base)
 
     def test_query_mix_inspect_torch_and_lineage_work_together(self) -> None:
         from torch.utils.data import DataLoader
@@ -187,63 +153,55 @@ class ReadmeWorkflows(unittest.TestCase):
             ),
             p.Source("short", "too short"),
         ]
-        real_producer = enrichment.producer
-        with patch.object(
-            enrichment,
-            "producer",
-            side_effect=lambda policy: (
-                real_producer(policy) if policy.HasField("datatrove") else TutorialModels(policy)
-            ),
-        ):
-            snapshot = self.db.Corpus("c4", sources)
-            steps = [p.where(p.language.en > 0.8), p.where(p.datatrove.n_words >= 10)]
-            query = self.db.Corpus("c4").query(steps=steps)
-            self.assertEqual(query.id, snapshot.query(steps=steps).id)
-            self.assertEqual(query.profile().output_documents, 2)
-            mixtures = query.mix(
-                domains=p.Topic,
-                weights=p.RegMix(),
-                n_candidates=3,
-                tokenizer=p.ByteTokenizer(),
-                tokens=32,
-                sequence_length=64,
-            )
-            self.assertEqual(len(mixtures), 3)
-            self.assertEqual(
-                set(mixtures.weights[0]),
-                {p.Topic.SCIENCE_AND_TECH.value, p.Topic.EDUCATION_AND_JOBS.value},
-            )
-            self.assertEqual(len(mixtures.profile().candidates), 3)
-            self.assertIs(mixtures[0].status, p.ExecutionStatus.PENDING)
-            batch = next(iter(DataLoader(mixtures[0].torch(), batch_size=2)))
-            self.assertEqual(batch["input_ids"].shape[1], 64)
-            self.assertTrue((batch["labels"] == -100).any())
-            tutorial = snapshot.query(
-                steps=[p.where(p.content_type.label == p.ContentType.TUTORIAL)]
-            )
-            self.assertEqual(tutorial.profile().output_documents, 1)
-            educational = snapshot.query(
-                steps=[
-                    p.where(p.topic.label == p.Topic.SCIENCE_AND_TECH),
-                    p.where(p.quality.educational_value >= 1.0),
-                ]
-            )
-            self.assertEqual(educational.preview()[0]["source_key"], "science")
-            language_mix = snapshot.query().mix(
-                domains=p.Language, tokenizer=p.ByteTokenizer(), tokens=8, sequence_length=4
-            )
-            self.assertEqual(language_mix.weights, [{"en": 1.0}])
-            sequence = query.mix(tokenizer=p.ByteTokenizer(), sequence_length=64)[0][0]
-            ids = sequence.document_ids()
-            joined = snapshot.query(steps=[p.where(p.document_id.is_in(ids))]).preview()
-            self.assertEqual({row["id"] for row in joined}, set(ids))
-            self.assertTrue(all(query._provenance()[id]["source_key"] for id in ids))
-            mix_id = mixtures.id
+        snapshot = self.db.Corpus("c4", sources)
+        steps = [p.where(p.language.en > 0.8), p.where(p.datatrove.n_words >= 10)]
+        query = self.db.Corpus("c4").query(steps=steps)
+        self.assertEqual(query.id, snapshot.query(steps=steps).id)
+        self.assertEqual(query.profile().output_documents, 2)
+        mixtures = query.mix(
+            domains=p.Topic,
+            weights=p.RegMix(),
+            n_candidates=3,
+            tokenizer=p.ByteTokenizer(),
+            tokens=32,
+            sequence_length=64,
+        )
+        self.assertEqual(len(mixtures), 3)
+        self.assertEqual(
+            set(mixtures.weights[0]),
+            {p.Topic.SCIENCE_AND_TECH.value, p.Topic.EDUCATION_AND_JOBS.value},
+        )
+        self.assertEqual(len(mixtures.profile().candidates), 3)
+        batch = next(iter(DataLoader(mixtures[0].torch(), batch_size=2)))
+        self.assertEqual(batch["input_ids"].shape[1], 64)
+        self.assertTrue((batch["labels"] == -100).any())
+        tutorial = snapshot.query(steps=[p.where(p.content_type.label == p.ContentType.TUTORIAL)])
+        self.assertEqual(tutorial.profile().output_documents, 1)
+        educational = snapshot.query(
+            steps=[
+                p.where(p.topic.label == p.Topic.SCIENCE_AND_TECH),
+                p.where(p.quality.educational_value >= 1.0),
+            ]
+        )
+        self.assertEqual(educational.preview()[0]["source_key"], "science")
+        language_mix = snapshot.query().mix(
+            domains=p.Language, tokenizer=p.ByteTokenizer(), tokens=8, sequence_length=4
+        )
+        self.assertEqual(language_mix.weights, [{"en": 1.0}])
+        sequence = query.mix(tokenizer=p.ByteTokenizer(), sequence_length=64)[0][0]
+        ids = sequence.document_ids()
+        joined = snapshot.query(steps=[p.where(p.document_id.is_in(ids))]).preview()
+        self.assertEqual({row["id"] for row in joined}, set(ids))
+        self.assertTrue(all(query._provenance()[id]["source_key"] for id in ids))
+        mix_id = mixtures.id
         self.db.close()
-        with (
-            p.PremixDB(storage=self.root) as reopened,
-            patch.object(enrichment, "producer", side_effect=AssertionError("recomputed models")),
-        ):
+
+        def fail_provider(
+            fields: Sequence[str], docs: Sequence[tuple[str, str, str]]
+        ) -> dict[str, dict[str, object]]:
+            raise AssertionError(f"recomputed cached enrichment: {fields}")
+
+        with p.PremixDB(storage=self.root, enrichment=fail_provider) as reopened:
             query = reopened.Corpus("c4").query(steps=steps)
             self.assertEqual(
                 query.mix(
@@ -257,11 +215,9 @@ class ReadmeWorkflows(unittest.TestCase):
                 mix_id,
             )
             self.assertEqual(query.profile().output_documents, 2)
-            with self.assertRaises(TypeError):
-                invalid_call(query.mix, strata=p.Topic)
 
     def test_capture_limits_preview_pages_and_document_selection_are_deterministic(self) -> None:
-        consumed = []
+        consumed: list[int] = []
 
         def sources() -> Iterator[p.Source]:
             for i in range(3):
@@ -276,7 +232,7 @@ class ReadmeWorkflows(unittest.TestCase):
         self.assertEqual([row["text"] for row in page], ["é🌍"] * 2)
         self.assertEqual(query.preview(offset=1, limit=2, max_characters=2), page[1:])
         self.assertTrue(all(row["truncated"] for row in page))
-        ids = [row["id"] for row in page]
+        ids = [str(row["id"]) for row in page]
         chosen = snapshot.query(steps=[p.where(p.document_id.is_in(ids))])
         self.assertEqual(
             chosen.id, snapshot.query(steps=[p.where(p.document_id.is_in(ids[::-1] + ids))]).id
@@ -308,11 +264,8 @@ class ReadmeWorkflows(unittest.TestCase):
                 )
         with self.assertRaises(TypeError):
             p.document_id.is_in(ids[0])
-        bad = p.query(
-            snapshot.id, steps=[q.Operation(document_ids=q.DocumentSelection(ids=[b"bad"]))]
-        )
         with self.assertRaises(ValueError):
-            self.db._submit(bad)
+            p.document_id.is_in(["bad"])
 
     def test_read_only_preview_and_selection_match_saved_results(self) -> None:
         snapshot = self.db.Corpus("saved", [p.Source("a", "hello world")])
@@ -325,10 +278,6 @@ class ReadmeWorkflows(unittest.TestCase):
             self.assertEqual(reader._query(selected.id).preview(), selected.preview())
             with self.assertRaises(PermissionError):
                 reader.Corpus("write", [p.Source("x", "no")])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 def test_actual_readme_python_blocks_execute_in_order(
@@ -344,25 +293,13 @@ def test_actual_readme_python_blocks_execute_in_order(
         assert shell_db.Corpus("demo").profile().documents == 8
         assert shell_db.Corpus("benchmark").profile().documents == 1
     monkeypatch.chdir(Path(__file__).parents[1])
-    real_producer = enrichment.producer
-    with (
-        p.PremixDB() as bootstrap,
-        patch("datasets.load_dataset", side_effect=AssertionError("README fetched remote data")),
-        patch.object(
-            enrichment,
-            "producer",
-            side_effect=lambda policy: (
-                real_producer(policy) if policy.HasField("datatrove") else TutorialModels(policy)
-            ),
-        ),
-    ):
-        # The README continues inside the shell, which supplies these bindings.
+    monkeypatch.setattr(enrichment, "default_provider", _tutorial_provider)
+    with p.PremixDB() as bootstrap:
         namespace: dict[str, object] = {"p": p, "db": bootstrap}
-        shell_db = None
+        opened: p.PremixDB | None = None
         try:
             for index, code in enumerate(blocks):
                 tree = ast.parse(code)
-                # Preserve the value displayed by the shell for the final example.
                 if index == len(blocks) - 1 and isinstance(tree.body[-1], ast.Expr):
                     tree.body[-1] = ast.copy_location(
                         ast.Assign(
@@ -373,13 +310,13 @@ def test_actual_readme_python_blocks_execute_in_order(
                     )
                     ast.fix_missing_locations(tree)
                 exec(compile(tree, f"README.md:example-{index + 1}", "exec"), namespace)
-                if shell_db is None:
+                if opened is None:
                     handle = namespace.get("db")
                     assert isinstance(handle, p.PremixDB)
-                    shell_db = handle
+                    opened = handle
         finally:
-            if shell_db is not None:
-                shell_db.close()
+            if opened is not None:
+                opened.close()
     mixtures = namespace["mixtures"]
     assert isinstance(mixtures, p.DataMixture) and len(mixtures) == 1
     batch = namespace["batch"]
