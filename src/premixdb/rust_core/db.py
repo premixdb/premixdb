@@ -64,6 +64,7 @@ _INTRINSIC_FIELD_NAMES: dict[int, str] = {
     q.FIELD_DATATROVE_UPPERCASE_WORD_RATIO: "datatrove.uppercase_word_ratio",
     q.FIELD_DATATROVE_CAPITALIZED_WORD_RATIO: "datatrove.capitalized_word_ratio",
     q.FIELD_DATATROVE_STOP_WORD_RATIO: "datatrove.stop_word_ratio",
+    q.FIELD_EMBEDDING_HARRIER: "embedding.harrier",
 }
 
 
@@ -227,7 +228,68 @@ def _translate_step(step: q.Operation) -> tuple[dict[str, object], list[str]]:
             },
             needed,
         )
-    raise NotImplementedError(f"Phase 2 vertical slice does not yet support query step {kind!r}")
+    if kind == "indexed_dedupe":
+        idx_op = step.indexed_dedupe
+        orders = []
+        needed = []
+        for order in idx_op.order_by:
+            fname = (
+                _intrinsic_name(order.selector.field)
+                if order.HasField("selector")
+                else _intrinsic_name(order.field)
+            )
+            needed.append(fname)
+            orders.append(
+                {
+                    "field": fname,
+                    "descending": order.direction == q.OrderBy.DIRECTION_DESC,
+                }
+            )
+        return (
+            {
+                "IndexedDedupe": {
+                    "index_name": idx_op.index_name,
+                    "threshold": idx_op.threshold if idx_op.HasField("threshold") else None,
+                    "order_by": orders,
+                }
+            },
+            needed,
+        )
+    if kind == "similarity_dedupe":
+        sim_op = step.similarity_dedupe
+        orders = []
+        needed = []
+        for order in sim_op.order_by:
+            fname = (
+                _intrinsic_name(order.selector.field)
+                if order.HasField("selector")
+                else _intrinsic_name(order.field)
+            )
+            needed.append(fname)
+            orders.append(
+                {
+                    "field": fname,
+                    "descending": order.direction == q.OrderBy.DIRECTION_DESC,
+                }
+            )
+        algo = "cosine" if sim_op.algorithm == q.SimilarityDedupe.COSINE else "jaccard"
+        emb_field: str | None = None
+        if algo == "cosine" and sim_op.HasField("embedding"):
+            emb_field = _intrinsic_name(sim_op.embedding.field)
+            needed.append(emb_field)
+        return (
+            {
+                "SimilarityDedupe": {
+                    "algorithm": algo,
+                    "threshold": sim_op.threshold,
+                    "n": sim_op.n or 5,
+                    "embedding_field": emb_field,
+                    "order_by": orders,
+                }
+            },
+            needed,
+        )
+    raise NotImplementedError(f"unsupported query step {kind!r}")
 
 
 class RustDatasetSplit:

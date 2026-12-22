@@ -116,14 +116,9 @@ def _offline_enrichment_patch(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(language_service, "LanguageScores", lambda *a, **kw: _LangOnly())
 
-    try:
-        from datatrove.pipeline.filters.c4_filters import C4BadWordsFilter
+    from recipes import t5
 
-        monkeypatch.setattr(
-            C4BadWordsFilter, "_get_badwords", lambda self, lang: re.compile(r"\bblocked\b")
-        )
-    except ImportError:
-        pass
+    monkeypatch.setattr(t5, "BAD_WORDS_PATTERN", r"\bblocked\b")
 
 
 def test_readme_example_runs_offline_with_packaged_demo_fixture(

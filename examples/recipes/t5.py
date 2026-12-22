@@ -4,34 +4,36 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 
+import _premixdb_core as _core
 import premixdb as p
-
-from ._common import filtered_sources, tokenizer_language
 
 # Unlabeled corpus only; the final T5 recipe also mixed supervised tasks.
 WEIGHTS = {"c4": 1.0}
 
+# Optional regex pattern for blocked words (matches offline without downloading external lists).
+BAD_WORDS_PATTERN: str | None = None
 
-def sources(crawl: Iterable[p.Source]) -> Iterator[p.Source]:
-    """Clean lines and apply the C4 blocked-word list before capture.
 
-    Explicitly use the paper's 3 sentences / 5 words, rather than DataTrove's
-    defaults of 5 sentences / 3 words. The blocked-word asset downloads on use.
+def sources(
+    crawl: Iterable[p.Source], *, bad_words_pattern: str | None = None
+) -> Iterator[p.Source]:
+    """Clean lines and apply the C4 sentence/word quality rules natively in Rust.
+
+    Uses the paper's 3 sentences / 5 words thresholds (§2.2).
     """
-    from datatrove.pipeline.filters import C4BadWordsFilter, C4QualityFilter
-
-    return filtered_sources(
-        crawl,
-        (
-            C4BadWordsFilter(default_language="en", keep_fraction=0.0, seed=0),
-            C4QualityFilter(
-                min_num_sentences=3,
-                min_words_per_line=5,
-                max_word_length=-1,
-                language=tokenizer_language(),
-            ),
-        ),
+    items = [src for src in crawl if src.text.strip()]
+    if not items:
+        return
+    pattern = BAD_WORDS_PATTERN if bad_words_pattern is None else bad_words_pattern
+    cleaned = _core.c4_filter_texts(
+        [src.text for src in items],
+        min_num_sentences=3,
+        min_words_per_line=5,
+        badwords_pattern=pattern,
     )
+    for src, text in zip(items, cleaned, strict=True):
+        if text is not None and text.strip():
+            yield p.Source(src.key, text)
 
 
 def query(snapshot: p.Snapshot) -> p.Query:

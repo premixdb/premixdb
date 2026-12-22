@@ -12,6 +12,7 @@ pub mod ir;
 pub mod mix;
 pub mod reader;
 pub mod snapshot;
+pub mod stats;
 pub mod store;
 pub mod tokenize;
 

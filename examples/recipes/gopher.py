@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator
 
 import premixdb as p
 
-from ._common import filtered_sources, gopher_filters
+from ._common import gopher_sources
 
 # Gopher Table 2. Appendix A.3.1 selects a mixture using held-out losses.
 WEIGHTS = {"web": 0.48, "books": 0.27, "c4": 0.10, "news": 0.10, "code": 0.03, "wiki": 0.02}
@@ -14,7 +14,7 @@ WEIGHTS = {"web": 0.48, "books": 0.27, "c4": 0.10, "news": 0.10, "code": 0.03, "
 
 def sources(crawl: Iterable[p.Source]) -> Iterator[p.Source]:
     """Apply the MassiveWeb heuristics, including all Table A1 repetition cutoffs."""
-    return filtered_sources(crawl, gopher_filters())
+    return gopher_sources(crawl)
 
 
 def query(snapshot: p.Snapshot, *, evaluation: p.Snapshot | None = None) -> p.Query:

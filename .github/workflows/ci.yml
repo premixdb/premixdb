@@ -38,4 +38,4 @@ jobs:
 
       - name: Verify Rust extension and all examples (README + lessons + recipes)
         run: |
-          uv run --no-sync pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py tests/test_all_examples.py tests/test_readme_workflows.py -n 0
+          uv run --no-sync pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py tests/test_rust_stats_and_fuzzy_dedupe.py tests/test_all_examples.py tests/test_readme_workflows.py -n 0

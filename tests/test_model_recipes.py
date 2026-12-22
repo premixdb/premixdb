@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -29,11 +28,7 @@ TEXT = (
 
 @pytest.fixture
 def offline_assets(monkeypatch: pytest.MonkeyPatch) -> None:
-    from datatrove.pipeline.filters.c4_filters import C4BadWordsFilter
-
-    monkeypatch.setattr(
-        C4BadWordsFilter, "_get_badwords", lambda self, lang: re.compile(r"\bblocked\b")
-    )
+    monkeypatch.setattr(t5, "BAD_WORDS_PATTERN", r"\bblocked\b")
 
     class LanguageScores:
         definition = {"provider": "recipe-language-test", "version": 1}
