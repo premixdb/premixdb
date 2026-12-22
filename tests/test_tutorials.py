@@ -20,9 +20,7 @@ from unittest.mock import patch
 import pytest
 
 import premixdb as p
-from premixdb.enrichment.types import ComputedRow, field
-from premixdb.enrichment.types import Document as FeatureDocument
-from premixdb.runtime import enrichment
+from premixdb import enrichment
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
@@ -69,7 +67,6 @@ def lesson_result(
         key: str(value) if isinstance(value, Path) else value for key, value in settings.items()
     }
     values["STORAGE"] = str(storage)
-    # Configure the lesson's editable Python values without passing it CLI flags.
     program = f"""
 import json
 import runpy
@@ -100,20 +97,17 @@ def run_lesson(name: str, storage: Path, **settings: Unpack[LessonSettings]) -> 
     return output.getvalue()
 
 
+def _offline_writing_style(
+    field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
+) -> dict[str, dict[str, object]]:
+    return {name: {"Float64": [1.2 for _ in documents]} for name in field_names}
+
+
 @pytest.mark.integration
 def test_lesson_entry_point_runs_in_a_fresh_process(tmp_path: Path) -> None:
     result = lesson_result("01_tiny_shakespeare_snapshots.py", tmp_path / "store")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Snapshot unchanged: True" in result.stdout
-
-
-class _OfflineWritingStyle:
-    definition = {"provider": "tutorial-writing-style-test", "version": 1}
-    cache_scope = "document"
-    fields = (field("quality.writing_style"),)
-
-    def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-        return [{"id": doc.id, "quality.writing_style": 1.2} for doc in documents]
 
 
 @pytest.mark.parametrize(
@@ -135,14 +129,7 @@ def test_local_sample_lessons_run_without_preparation(
     tmp_path: Path, name: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if name == "02_c4_filtering.py":
-        real_producer = enrichment.producer
-        monkeypatch.setattr(
-            enrichment,
-            "producer",
-            lambda policy: (
-                real_producer(policy) if policy.HasField("datatrove") else _OfflineWritingStyle()
-            ),
-        )
+        monkeypatch.setattr(enrichment, "default_provider", _offline_writing_style)
     output = run_lesson(name, tmp_path / "store")
     assert expected in output
     if name.startswith("01"):
@@ -155,14 +142,7 @@ def test_web_and_science_lessons_show_filter_dedupe_and_distribution(
 ) -> None:
     web, papers = inputs
     storage = tmp_path / "store"
-    real_producer = enrichment.producer
-    monkeypatch.setattr(
-        enrichment,
-        "producer",
-        lambda policy: (
-            real_producer(policy) if policy.HasField("datatrove") else _OfflineWritingStyle()
-        ),
-    )
+    monkeypatch.setattr(enrichment, "default_provider", _offline_writing_style)
     output = run_lesson("02_c4_filtering.py", storage, INPUT=web)
     assert "Captured documents: 3" in output
     assert "Selected documents: 1" in output
@@ -188,7 +168,6 @@ def test_mixture_lessons_use_named_domains_and_reproducible_candidates(
         assert label in output
     first = run_lesson("09_regmix_candidates.py", storage, WEB=web, PAPERS=papers)
     second = run_lesson("09_regmix_candidates.py", storage, WEB=web, PAPERS=papers)
-    # Reopening the same inputs preserves both proposal weights and packed tokens.
     assert first == second
     assert first.count("Candidate ") == 4
     assert "First chosen sequence: 0" in first
@@ -206,21 +185,18 @@ def test_quality_lesson_reuses_real_cache_with_controlled_model(
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(EXAMPLES))
+    calls = 0
 
-    class Scores:
-        definition = {"provider": "tutorial-quality-test", "version": 1}
-        fields = (field("quality.educational_value"),)
-        calls = 0
-
-        def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-            Scores.calls += 1
-            return [
-                {
-                    "id": doc.id,
-                    "quality.educational_value": 2.0 if doc.text.startswith("Science") else 0.5,
-                }
-                for doc in documents
-            ]
+    def scores(
+        field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
+    ) -> dict[str, dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        return {
+            "quality.educational_value": {
+                "Float64": [2.0 if text.startswith("Science") else 0.5 for _, _, text in documents]
+            }
+        }
 
     spec = importlib.util.spec_from_file_location(
         "quality_lesson", EXAMPLES / "07_c4_quality_scores.py"
@@ -231,17 +207,16 @@ def test_quality_lesson_reuses_real_cache_with_controlled_model(
     lesson = cast(QualityLesson, module)
     lesson.INPUT = web
     lesson.STORAGE = tmp_path / "store"
-    with patch.object(enrichment, "producer", return_value=Scores()):
-        lesson.main()
-        assert "Captured → selected documents: 2 → 1" in capsys.readouterr().out
-        lesson.MINIMUM = 0.0
-        lesson.main()
-        assert "Captured → selected documents: 2 → 2" in capsys.readouterr().out
-    assert Scores.calls == 1
+    monkeypatch.setattr(enrichment, "default_provider", scores)
+    lesson.main()
+    assert "Captured → selected documents: 2 → 1" in capsys.readouterr().out
+    lesson.MINIMUM = 0.0
+    lesson.main()
+    assert "Captured → selected documents: 2 → 2" in capsys.readouterr().out
+    assert calls == 1
 
 
 def test_snapshot_and_query_inline_previews_preserve_fields_and_truncation(tmp_path: Path) -> None:
-    # Lesson 01 exercises snapshot previews, whose message type differs from query previews.
     with p.PremixDB(storage=tmp_path) as db:
         snapshot = db.Corpus("preview", [p.Source("speech", "héllo world")])
         for resource in (snapshot, snapshot.query()):
@@ -307,13 +282,10 @@ def test_lesson_missing_input_explains_preparation(tmp_path: Path) -> None:
 def test_quality_lesson_uses_checked_in_c4_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Scores:
-        definition = {"provider": "local-sample-quality-test", "version": 1}
-        fields = (field("quality.educational_value"),)
-
-        def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-            return [{"id": doc.id, "quality.educational_value": 2.0} for doc in documents]
-
-    monkeypatch.setattr(enrichment, "producer", lambda policy: Scores())
+    monkeypatch.setattr(
+        enrichment,
+        "default_provider",
+        lambda fields, docs: {"quality.educational_value": {"Float64": [2.0 for _ in docs]}},
+    )
     output = run_lesson("07_c4_quality_scores.py", tmp_path / "store")
     assert "Captured → selected documents: 8 → 8" in output

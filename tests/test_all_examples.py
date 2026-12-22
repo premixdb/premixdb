@@ -21,101 +21,70 @@ import pytest
 import torch
 
 import premixdb as p
-from premixdb.cli.main import _shell_banner
-from premixdb.enrichment import language as language_service
-from premixdb.enrichment.types import ComputedRow, field
-from premixdb.enrichment.types import Document as FeatureDocument
-from premixdb.internal import derivation_pb2 as d
-from premixdb.runtime import enrichment
-from premixdb.v1 import field_pb2 as f
+from premixdb import enrichment
+from premixdb.cli import _shell_banner
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
 
 
-class _OfflineModels:
-    """Deterministic local substitute for remote HuggingFace / fastText model downloads."""
+def _offline_provider(
+    field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
+) -> dict[str, dict[str, object]]:
+    """Deterministic offline substitute for remote HuggingFace / fastText models."""
+    out: dict[str, dict[str, object]] = {}
+    topics = [t.value for t in p.Topic]
+    formats = [c.value for c in p.ContentType]
+    sci_idx = topics.index(p.Topic.SCIENCE_AND_TECH.value)
+    trv_idx = topics.index(p.Topic.TRAVEL.value)
+    tut_idx = formats.index(p.ContentType.TUTORIAL.value)
+    news_idx = formats.index(p.ContentType.NEWS_ARTICLE.value)
 
-    definition = {"provider": "example-verify-offline", "version": 1}
-    cache_scope = "document"
-
-    def __init__(self, policy: d.EnrichmentProducer) -> None:
-        if policy.HasField("language"):
-            self.fields = (
-                field("language.en"),
-                field("language.fr"),
-                field("language.label", element_type=f.VALUE_STRING),
-            )
-        elif policy.model.kind == d.ModelProducer.TOPIC:
-            self.fields = (field("weborganizer.topic", width=24, classes=tuple(p.Topic)),)
-        elif policy.model.kind == d.ModelProducer.CONTENT_TYPE:
-            self.fields = (
-                field("weborganizer.content_type", width=24, classes=tuple(p.ContentType)),
-            )
-        else:
-            self.fields = (
-                field("quality.writing_style"),
-                field("quality.required_expertise"),
-                field("quality.facts_and_trivia"),
-                field("quality.educational_value"),
-            )
-
-    def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-        rows: list[ComputedRow] = []
-        for idx, doc in enumerate(documents):
-            even = idx % 2 == 0
-            values: dict[str, object] = {
-                "language.en": 0.995 if doc.text else None,
-                "language.fr": 0.005 if doc.text else None,
-                "language.label": "en" if doc.text else None,
-                "quality.writing_style": 1.5,
-                "quality.required_expertise": 1.0,
-                "quality.facts_and_trivia": 1.0,
-                "quality.educational_value": 2.0 if even else 0.5,
-                "weborganizer.topic": [
-                    10.0 if label is (p.Topic.SCIENCE_AND_TECH if even else p.Topic.TRAVEL) else 0.0
-                    for label in p.Topic
-                ],
-                "weborganizer.content_type": [
-                    10.0
-                    if label is (p.ContentType.TUTORIAL if even else p.ContentType.NEWS_ARTICLE)
-                    else 0.0
-                    for label in p.ContentType
-                ],
+    for name in field_names:
+        if name == "language.label":
+            out[name] = {"Text": ["en" if text else None for _, _, text in documents]}
+        elif name.startswith("language."):
+            code = name.removeprefix("language.")
+            out[name] = {
+                "Float64": [
+                    (0.995 if code == "en" else 0.005) if text else None for _, _, text in documents
+                ]
             }
-            rows.append(
-                cast(
-                    ComputedRow,
-                    {"id": doc.id, **{spec.name: values[spec.name] for spec in self.fields}},
-                )
-            )
-        return rows
+        elif name == "quality.writing_style":
+            out[name] = {"Float64": [1.5 for _ in documents]}
+        elif name == "quality.educational_value":
+            out[name] = {"Float64": [2.0 if i % 2 == 0 else 0.5 for i in range(len(documents))]}
+        elif name.startswith("quality."):
+            out[name] = {"Float64": [1.0 for _ in documents]}
+        elif name == "weborganizer.topic":
+            vecs = []
+            for i in range(len(documents)):
+                row = [0.0] * len(topics)
+                row[sci_idx if i % 2 == 0 else trv_idx] = 10.0
+                vecs.append(row)
+            out[name] = {"Vector": {"width": len(topics), "classes": topics, "values": vecs}}
+        elif name == "weborganizer.content_type":
+            vecs = []
+            for i in range(len(documents)):
+                row = [0.0] * len(formats)
+                row[tut_idx if i % 2 == 0 else news_idx] = 10.0
+                vecs.append(row)
+            out[name] = {"Vector": {"width": len(formats), "classes": formats, "values": vecs}}
+        elif name == "embedding.harrier":
+            out[name] = {
+                "Vector": {
+                    "width": 2,
+                    "classes": [],
+                    "values": [
+                        [1.0, 0.0] if i % 2 == 0 else [0.0, 1.0] for i in range(len(documents))
+                    ],
+                }
+            }
+    return out
 
 
 def _offline_enrichment_patch(monkeypatch: pytest.MonkeyPatch) -> None:
-    real_producer = enrichment.producer
-    monkeypatch.setattr(
-        enrichment,
-        "producer",
-        lambda policy: (
-            real_producer(policy)
-            if policy.HasField("datatrove") or policy.HasField("dupekit")
-            else _OfflineModels(policy)
-        ),
-    )
-
-    class _LangOnly:
-        definition = {"provider": "example-verify-lang", "version": 1}
-        cache_scope = "document"
-        fields = (field("language.en"), field("language.label", element_type=f.VALUE_STRING))
-
-        def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-            return [
-                {"id": doc.id, "language.en": 0.999, "language.label": "en"} for doc in documents
-            ]
-
-    monkeypatch.setattr(language_service, "LanguageScores", lambda *a, **kw: _LangOnly())
-
+    monkeypatch.setattr(enrichment, "default_provider", _offline_provider)
     from recipes import t5
 
     monkeypatch.setattr(t5, "BAD_WORDS_PATTERN", r"\bblocked\b")
@@ -137,13 +106,10 @@ def test_readme_example_runs_offline_with_packaged_demo_fixture(
         assert bootstrap.Corpus("demo").profile().documents == 8
         assert bootstrap.Corpus("benchmark").profile().documents == 1
 
-    # Ensure zero remote model downloads are attempted; packaged demo-enrichment.json handles demo.
-    with (
-        patch("datasets.load_dataset", side_effect=AssertionError("README fetched remote data")),
-        patch(
-            "premixdb.enrichment.models._sequence_model",
-            side_effect=AssertionError("README downloaded a neural model"),
-        ),
+    # Ensure zero remote downloads are attempted; packaged demo-enrichment.json handles demo.
+    with patch(
+        "premixdb.enrichment._compute_optional_ml_columns",
+        side_effect=AssertionError("README attempted remote ML inference"),
     ):
         namespace: dict[str, object] = {}
         opened_db: p.PremixDB | None = None
@@ -162,20 +128,22 @@ def test_readme_example_runs_offline_with_packaged_demo_fixture(
                 exec(compile(tree, f"README.md:block-{index + 1}", "exec"), namespace)
                 if opened_db is None and isinstance(namespace.get("db"), p.PremixDB):
                     opened_db = cast(p.PremixDB, namespace["db"])
+            mixtures = namespace["mixtures"]
+            assert isinstance(mixtures, p.DataMixture)
+            assert len(mixtures) == 1
+            train_profile = mixtures[0].train.profile()
         finally:
             if opened_db is not None:
                 opened_db.close()
 
-    mixtures = namespace["mixtures"]
-    assert isinstance(mixtures, p.DataMixture)
-    assert len(mixtures) == 1
     batch = cast(dict[str, torch.Tensor], namespace["batch"])
     assert set(batch) == {"input_ids", "attention_mask", "labels"}
     assert tuple(batch["input_ids"].shape) == (1, 2048)
     assert tuple(batch["attention_mask"].shape) == (1, 2048)
     assert tuple(batch["labels"].shape) == (1, 2048)
-    # 3 content tokens + 1 EOS separator = 4 attended tokens; rest masked as -100.
-    assert int(batch["attention_mask"].sum().item()) == 4
+    assert train_profile.content_tokens == 3
+    expected_active = train_profile.content_tokens + train_profile.separator_tokens
+    assert int(batch["attention_mask"].sum().item()) == expected_active
     assert bool((batch["labels"][batch["attention_mask"] == 0] == -100).all().item())
 
 
@@ -188,7 +156,7 @@ def test_readme_example_runs_inside_premixdb_shell_subprocess(tmp_path: Path) ->
     lines[-1] = f"batch = {lines[-1]}"
     script = (
         "\n".join(lines)
-        + "\nprint('SHELL_README_OK', tuple(batch['input_ids'].shape), int(batch['attention_mask'].sum().item()))\nexit()\n"
+        + "\nprint('SHELL_README_OK', tuple(batch['input_ids'].shape), mixtures[0].train.profile().content_tokens)\nexit()\n"
     )
     result = subprocess.run(
         [sys.executable, "-m", "premixdb", "--storage", str(tmp_path / "shell-store"), "shell"],
@@ -198,7 +166,7 @@ def test_readme_example_runs_inside_premixdb_shell_subprocess(tmp_path: Path) ->
         timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "SHELL_README_OK (1, 2048) 4" in result.stdout
+    assert "SHELL_README_OK (1, 2048) 3" in result.stdout
 
 
 def _all_numbered_examples() -> list[Path]:
@@ -213,7 +181,7 @@ def _all_numbered_examples() -> list[Path]:
 def test_every_numbered_example_runs(
     script: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify every numbered script in examples/ runs end-to-end without error."""
+    """Verify every numbered script in examples/ runs end-to-end on the Rust engine."""
     _offline_enrichment_patch(monkeypatch)
     monkeypatch.syspath_prepend(str(EXAMPLES))
     namespace = runpy.run_path(str(script), run_name="example_verify")
@@ -222,7 +190,6 @@ def test_every_numbered_example_runs(
 
     storage = tmp_path / script.stem
     if script.name.startswith("11_"):
-        # Bound training steps/width so the full RegMix ablation runs in ~1s.
         for category, overrides in (
             ("DATA", {"storage": storage, "limit": 24}),
             ("TRAINING", {"steps": 2, "batch_size": 2}),

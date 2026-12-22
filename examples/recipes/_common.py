@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 
-import _premixdb_core as _core
 import premixdb as p
+from premixdb import _premixdb_core as _core
 
 
 def gopher_sources(sources: Iterable[p.Source]) -> Iterator[p.Source]:

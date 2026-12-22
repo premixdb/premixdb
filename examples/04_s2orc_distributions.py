@@ -5,7 +5,6 @@ from __future__ import annotations
 from _tutorial import DEFAULT_STORAGE, PAPERS, check_inputs
 
 import premixdb as p
-from premixdb.v1.query_pb2 import FIELD_DATATROVE_N_WORDS
 
 INPUT = PAPERS
 STORAGE = DEFAULT_STORAGE
@@ -21,10 +20,10 @@ def main() -> None:
         )
         query = snapshot.query(steps=[p.where(p.datatrove.n_words >= 0)])
         profile = query.profile()
-        words = next(field for field in profile.fields if field.field == FIELD_DATATROVE_N_WORDS)
+        words = next(field for field in profile.fields if field.name == "datatrove.n_words")
         print("Papers inspected:", profile.output_documents)
         distribution = words.distributions[0]
-        if distribution.HasField("numeric"):
+        if distribution.numeric is not None:
             print("Mean words per paper:", distribution.numeric.mean)
             print(
                 "Word-count range:",

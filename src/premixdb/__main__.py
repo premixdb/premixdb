@@ -1,6 +1,10 @@
-"""Inspect published data or open a Python shell: python -m premixdb --help."""
+"""Entry point for `python -m premixdb`."""
 
-from premixdb.cli.main import main
+from __future__ import annotations
+
+import sys
+
+from premixdb.cli import main
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

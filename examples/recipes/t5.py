@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 
-import _premixdb_core as _core
 import premixdb as p
+from premixdb import _premixdb_core as _core
 
 # Unlabeled corpus only; the final T5 recipe also mixed supervised tasks.
 WEIGHTS = {"c4": 1.0}

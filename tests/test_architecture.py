@@ -1,4 +1,4 @@
-"""Keep shared algorithms and readers independent of API and runtime loading."""
+"""Verify the thin Phase 4 Python UX architecture and zero legacy dependencies."""
 
 from __future__ import annotations
 
@@ -11,45 +11,68 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src/premixdb"
 
+_REMOVED_LEGACY_PACKAGES = {
+    "google",
+    "protobuf",
+    "blake3",
+    "pyroaring",
+    "fasteners",
+    "datatrove",
+    "spacy",
+    "dupekit",
+    "pyarrow",
+    "tldextract",
+    "fsspec",
+}
+
+
+def test_python_package_is_thin_ux_layer() -> None:
+    py_files = sorted(p.relative_to(PACKAGE).as_posix() for p in PACKAGE.rglob("*.py"))
+    assert py_files == [
+        "__init__.py",
+        "__main__.py",
+        "cli.py",
+        "db.py",
+        "enrichment.py",
+        "expr.py",
+        "torch.py",
+        "version.py",
+    ]
+
 
 @pytest.mark.parametrize(
-    "package,forbidden",
+    ("module_file", "forbidden"),
     [
-        ("engine", {"api", "runtime", "cli"}),
-        ("schemas", {"api", "runtime", "cli"}),
-        ("fields", {"api", "runtime", "cli"}),
-        ("storage", {"api", "runtime", "cli"}),
-        ("training", {"api", "runtime", "cli"}),
-        ("enrichment", {"api", "runtime", "cli"}),
-        ("runtime", {"api", "cli"}),
+        ("expr.py", {"db", "cli", "enrichment", "torch"}),
+        ("torch.py", {"db", "cli", "enrichment", "expr"}),
+        ("enrichment.py", {"db", "cli", "torch"}),
+        ("db.py", {"cli"}),
     ],
 )
-def test_package_import_boundaries(package: str, forbidden: set[str]) -> None:
-    violations = []
-    for path in sorted((PACKAGE / package).rglob("*.py")):
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imports = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                if node.level:
-                    parent = ["premixdb", *path.relative_to(PACKAGE).parts[:-1]]
-                    base = ".".join(parent[: len(parent) - node.level + 1])
-                    module = base + ("." + node.module if node.module else "")
-                else:
-                    module = node.module or ""
-                imports = [module + "." + alias.name for alias in node.names]
-            else:
-                continue
-            for name in imports:
-                parts = name.split(".")
-                if len(parts) >= 2 and parts[0] == "premixdb" and parts[1] in forbidden:
-                    violations.append(f"{path.relative_to(PACKAGE)}:{node.lineno}: {name}")
-    assert not violations, "Forbidden layer imports:\n" + "\n".join(violations)
+def test_thin_layer_import_boundaries(module_file: str, forbidden: set[str]) -> None:
+    path = PACKAGE / module_file
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            imports = [f"{module}.{alias.name}" if module else alias.name for alias in node.names]
+        else:
+            continue
+        for name in imports:
+            parts = name.split(".")
+            if parts[0] in _REMOVED_LEGACY_PACKAGES:
+                violations.append(f"{module_file}:{node.lineno}: removed legacy import {name}")
+            if len(parts) >= 2 and parts[0] == "premixdb" and parts[1] in forbidden:
+                violations.append(f"{module_file}:{node.lineno}: forbidden layer import {name}")
+    assert not violations, "\n".join(violations)
 
 
-def test_public_import_and_read_only_catalog_do_not_load_runtime(tmp_path: Path) -> None:
+def test_public_import_does_not_eagerly_import_torch_or_transformers(tmp_path: Path) -> None:
     # Use a fresh interpreter so test collection cannot mask eager imports.
+    storage = tmp_path / "ro-store"
     subprocess.run(
         [
             sys.executable,
@@ -58,21 +81,23 @@ def test_public_import_and_read_only_catalog_do_not_load_runtime(tmp_path: Path)
 import importlib.abc
 import sys
 
-class BlockRuntime(importlib.abc.MetaPathFinder):
+BLOCKED = {"torch", "transformers", "datasets", "sentence_transformers", "IPython"}
+
+class BlockOptional(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "premixdb.runtime" or fullname.startswith("premixdb.runtime."):
-            raise AssertionError("unexpected runtime import: " + fullname)
+        top = fullname.split(".", 1)[0]
+        if top in BLOCKED:
+            raise AssertionError("unexpected eager optional import: " + fullname)
 
-sys.meta_path.insert(0, BlockRuntime())
-import premixdb
-from premixdb.storage.objects import ObjectStore
+sys.meta_path.insert(0, BlockOptional())
+import premixdb as p
 
-with ObjectStore(sys.argv[1]):
-    pass
-with premixdb.PremixDB(storage=sys.argv[1], read_only=True) as db:
-    assert db.Corpus.list() == []
+with p.PremixDB(storage=sys.argv[1]) as db:
+    assert list(db.Corpus.list()) == []
+with p.PremixDB(storage=sys.argv[1], read_only=True) as db:
+    assert list(db.Corpus.list()) == []
 """,
-            str(tmp_path),
+            str(storage),
         ],
         check=True,
     )

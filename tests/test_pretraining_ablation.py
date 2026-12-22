@@ -15,10 +15,7 @@ import torch
 from torch import Tensor, nn
 
 import premixdb as p
-from premixdb.enrichment.types import ComputedRow, field
-from premixdb.enrichment.types import Document as FeatureDocument
-from premixdb.internal import derivation_pb2 as d
-from premixdb.runtime import enrichment
+from premixdb import enrichment
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SCRIPT = EXAMPLES / "11_c4_pretraining_ablation.py"
@@ -69,52 +66,46 @@ def test_transformer_cannot_see_future_training_targets(lesson: dict[str, object
     assert not torch.equal(original[:, 6:], changed[:, 6:])
 
 
-class Classifier:
-    definition = {"provider": "ablation-test", "version": 1}
-
-    def __init__(self, policy: d.EnrichmentProducer) -> None:
-        self.topic = policy.model.kind == d.ModelProducer.TOPIC
-        labels = p.Topic if self.topic else p.ContentType
-        self.fields = (
-            field(
-                "weborganizer.topic" if self.topic else "weborganizer.content_type",
-                width=24,
-                classes=tuple(label.value for label in labels),
-            ),
-        )
-
-    def compute(self, documents: Sequence[FeatureDocument]) -> list[ComputedRow]:
-        result: list[ComputedRow] = []
-        for doc in documents:
-            # Give the natural C4 sample two controlled labels as well as the
-            # explicit labels in the generated fixture. No model download.
-            local_label = (
-                not doc.text.startswith(
-                    ("Science document", "Tutorial document", "Travel document")
+def _controlled_classifier(
+    field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
+) -> dict[str, dict[str, object]]:
+    result: dict[str, dict[str, object]] = {}
+    for name in field_names:
+        if name == "weborganizer.topic":
+            classes = [item.value for item in p.Topic]
+            values: list[list[float]] = []
+            for _, _, text in documents:
+                local_label = (
+                    not text.startswith(
+                        ("Science document", "Tutorial document", "Travel document")
+                    )
+                    and len(text) % 2 == 0
                 )
-                and len(doc.text) % 2 == 0
-            )
-            if self.topic:
                 label = (
                     p.Topic.SCIENCE_AND_TECH
-                    if doc.text.startswith("Science") or local_label
+                    if text.startswith("Science") or local_label
                     else p.Topic.TRAVEL
                 )
-                labels = p.Topic
-            else:
+                values.append([10.0 if item == label else 0.0 for item in p.Topic])
+            result[name] = {"Vector": {"width": len(classes), "classes": classes, "values": values}}
+        elif name == "weborganizer.content_type":
+            classes = [item.value for item in p.ContentType]
+            values = []
+            for _, _, text in documents:
+                local_label = (
+                    not text.startswith(
+                        ("Science document", "Tutorial document", "Travel document")
+                    )
+                    and len(text) % 2 == 0
+                )
                 label = (
                     p.ContentType.TUTORIAL
-                    if doc.text.startswith("Tutorial") or local_label
+                    if text.startswith("Tutorial") or local_label
                     else p.ContentType.NEWS_ARTICLE
                 )
-                labels = p.ContentType
-            result.append(
-                {
-                    "id": doc.id,
-                    self.fields[0].name: [10.0 if item == label else 0.0 for item in labels],
-                }
-            )
-        return result
+                values.append([10.0 if item == label else 0.0 for item in p.ContentType])
+            result[name] = {"Vector": {"width": len(classes), "classes": classes, "values": values}}
+    return result
 
 
 @pytest.mark.integration
@@ -148,7 +139,7 @@ def test_regmix_search_trains_every_candidate_and_selects_reusable_weights(
         EVALUATION={"batches": 2},
         MIX={"domains": domains, "candidates": 3},
     )
-    monkeypatch.setattr(enrichment, "producer", Classifier)
+    monkeypatch.setattr(enrichment, "default_provider", _controlled_classifier)
     old_threads = torch.get_num_threads()
     try:
         main()

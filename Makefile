@@ -1,26 +1,26 @@
 UV ?= uv
 UVX ?= uvx
-RUN = $(UV) run --locked
+RUN = $(UV) run --no-sync
 
-.PHONY: help install shell sync lint format typecheck protos test test-all integration coverage check build publish audit benchmark rust-develop rust-test rust-lint rust-check verify-examples
+.PHONY: help install shell sync lint format typecheck test test-all integration coverage check build publish audit benchmark rust-develop rust-test rust-lint rust-check verify-examples
 
 help:
-	@echo 'make shell     Run the local checkout with uvx'
-	@echo 'make install   Install the checkout as an editable CLI tool'
-	@echo 'make sync      Install the locked development environment'
-	@echo 'make check     Run lint, types, protobuf, coverage, and package checks'
-	@echo 'make test      Run fast tests with bounded fixtures'
-	@echo 'make test-all  Run fast tests and integration checks'
-	@echo 'make integration Run package, example, and process checks'
-	@echo 'make format    Format project Python files'
-	@echo 'make build     Build and validate fresh wheel and source distributions'
-	@echo 'make publish   Build, validate, and publish to PyPI'
-	@echo 'make audit     Audit locked runtime dependencies for known vulnerabilities'
-	@echo 'make benchmark Measure performance and save a local baseline'
-	@echo 'make rust-develop Build and install the Rust PyO3 extension into the active venv'
-	@echo 'make rust-test Run Cargo workspace unit tests'
-	@echo 'make rust-lint Run cargo fmt --check and clippy across the Rust workspace'
-	@echo 'make rust-check Run Rust lint, unit tests, and PyO3 extension build'
+	@echo 'make shell           Run the local checkout with uvx'
+	@echo 'make install         Install the checkout as an editable CLI tool'
+	@echo 'make sync            Install the locked development environment (with Rust core)'
+	@echo 'make check           Run Rust checks, Python lint, types, tests, and example verification'
+	@echo 'make test            Run fast tests with bounded fixtures'
+	@echo 'make test-all        Run fast tests and integration checks'
+	@echo 'make integration     Run package, example, and process checks'
+	@echo 'make format          Format project Python and Rust files'
+	@echo 'make build           Build and validate fresh wheel and source distributions'
+	@echo 'make publish         Build, validate, and publish to PyPI'
+	@echo 'make audit           Audit locked runtime dependencies for known vulnerabilities'
+	@echo 'make benchmark       Measure 100k+ document Rust core benchmark'
+	@echo 'make rust-develop    Build and install the Rust PyO3 extension into the active venv'
+	@echo 'make rust-test       Run Cargo workspace unit tests'
+	@echo 'make rust-lint       Run cargo fmt --check and clippy across the Rust workspace'
+	@echo 'make rust-check      Run Rust lint, unit tests, and PyO3 extension build'
 	@echo 'make verify-examples Verify README and every example/recipe script end-to-end'
 
 install:
@@ -37,13 +37,11 @@ lint:
 	$(RUN) ruff format --check .
 
 format:
+	cargo fmt --all
 	$(RUN) ruff format .
 
 typecheck:
 	$(RUN) ty check
-
-protos:
-	$(RUN) python scripts/generate_protos.py --check
 
 test:
 	$(RUN) pytest
@@ -57,7 +55,7 @@ integration:
 coverage:
 	$(RUN) pytest -m 'not performance' --cov --cov-config=pyproject.toml --cov-report=term-missing --cov-report=xml --junitxml=reports/tests.xml
 
-check: lint typecheck protos coverage build
+check: rust-check lint typecheck test-all verify-examples
 
 build:
 	rm -rf reports/dist
@@ -75,10 +73,10 @@ audit:
 	$(RUN) pip-audit --requirement reports/requirements-audit.txt --require-hashes --disable-pip --strict
 
 benchmark:
-	$(RUN) pytest tests/benchmarks -n 0 -m performance --benchmark-enable --benchmark-only --benchmark-save=local
+	$(RUN) python scripts/benchmark_rust_core.py --documents 100000
 
 rust-develop:
-	$(UV) run --no-sync maturin develop --manifest-path crates/premixdb-py/Cargo.toml
+	$(RUN) maturin develop
 
 rust-test:
 	cargo test --workspace
@@ -88,8 +86,7 @@ rust-lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 rust-check: rust-lint rust-test rust-develop
-	$(UV) run --no-sync pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py tests/test_rust_stats_and_fuzzy_dedupe.py -n 0
+	$(RUN) pytest tests/test_rust_workspace.py tests/test_rust_stats_and_fuzzy_dedupe.py -n 0
 
 verify-examples:
-	$(UV) run --no-sync pytest tests/test_all_examples.py tests/test_readme_workflows.py -n 0
-
+	$(RUN) pytest tests/test_all_examples.py tests/test_readme_workflows.py -n 0

@@ -1,4 +1,4 @@
-"""Behavioral and parity tests for Phase 3 native Rust stats and fuzzy deduplication."""
+"""Behavioral tests for native Rust stats, fuzzy deduplication, and slimmed packaging."""
 
 from __future__ import annotations
 
@@ -7,18 +7,8 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
-import pytest
-
 import premixdb as p
-from premixdb.rust_core import RustPremixDB
-
-try:
-    import _premixdb_core as _core
-except ModuleNotFoundError:
-    pytest.skip(
-        "build the Rust extension first with `make rust-develop`",
-        allow_module_level=True,
-    )
+from premixdb import _premixdb_core as _core
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,7 +20,7 @@ def test_native_rust_text_stats_and_auto_query_execution(tmp_path: Path) -> None
         p.Source("p2", "Scientific paper text. " * 90),
         p.Source("empty", ""),
     ]
-    with RustPremixDB(storage=tmp_path / "stats-store") as db:
+    with p.PremixDB(storage=tmp_path / "stats-store") as db:
         snap = db.Corpus("papers", docs)
         query = snap.query(steps=[p.where(p.datatrove.n_words >= 200)])
         assert query.profile().output_documents == 2
@@ -75,7 +65,6 @@ def test_native_rust_minhash_lsh_jaccard_cosine_and_csr_greedy(tmp_path: Path) -
     )
     assert cos_edges == [(0, 1)]
 
-    # End-to-end Rust Engine indexed_dedupe & similarity_dedupe
     def emb_provider(
         field_names: Sequence[str], documents: Sequence[tuple[str, str, str]]
     ) -> dict[str, dict[str, object]]:
@@ -91,7 +80,7 @@ def test_native_rust_minhash_lsh_jaccard_cosine_and_csr_greedy(tmp_path: Path) -
             }
         }
 
-    with RustPremixDB(storage=tmp_path / "fuzzy-store", enrichment=emb_provider) as db:
+    with p.PremixDB(storage=tmp_path / "fuzzy-store", enrichment=emb_provider) as db:
         snap = db.Corpus(
             "crawl",
             [p.Source("a", base), p.Source("b", near), p.Source("c", distinct)],
@@ -123,10 +112,16 @@ def test_native_rust_minhash_lsh_jaccard_cosine_and_csr_greedy(tmp_path: Path) -
         assert cosine_q.profile().output_documents == 2
 
 
-def test_pyproject_slimmed_default_dependencies() -> None:
+def test_pyproject_maturin_and_slimmed_default_dependencies() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["build-system"]["build-backend"] == "maturin"
     default_deps = " ".join(pyproject["project"]["dependencies"]).lower()
     for removed in (
+        "protobuf",
+        "blake3",
+        "pyroaring",
+        "fasteners",
+        "tokenizers",
         "datatrove",
         "spacy",
         "tldextract",
