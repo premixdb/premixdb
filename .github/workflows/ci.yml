@@ -23,17 +23,19 @@ jobs:
         run: uv sync --locked --all-extras
 
       - name: Rust lint and unit tests
+        env:
+          PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
       - name: Build Rust PyO3 extension
-        run: uv run --locked maturin develop --manifest-path crates/premixdb-py/Cargo.toml
+        run: uv run --no-sync maturin develop --manifest-path crates/premixdb-py/Cargo.toml
 
       - name: Python lint
-        run: uv run --locked ruff check . && uv run --locked ruff format --check .
+        run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
 
       - name: Verify Rust extension and all examples (README + lessons + recipes)
         run: |
-          uv run --locked pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py tests/test_all_examples.py tests/test_readme_workflows.py -n 0
+          uv run --no-sync pytest tests/test_rust_workspace.py tests/test_rust_vertical_slice.py tests/test_all_examples.py tests/test_readme_workflows.py -n 0
